@@ -1,3 +1,7 @@
+import os
+
+os.environ["DJANGO_SECRET_KEY"] = "test-only-django-secret-key"
+
 from .base import *  # noqa: F403
 
 ALLOWED_HOSTS = [*ALLOWED_HOSTS, "testserver"]  # noqa: F405
