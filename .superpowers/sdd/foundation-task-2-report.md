@@ -94,3 +94,55 @@ git diff --check
 - As with the inherited work, `uv` needs approved access to its shared dependency
   cache outside this worktree for verification commands. No project source files
   are affected by that access.
+
+## Review fixes: inactive sessions and malformed LINE responses
+
+### RED (fresh)
+
+Before changing application code, I added regressions and ran:
+
+```text
+uv run pytest tests/accounts/test_line_login.py::test_verify_line_id_token_rejects_malformed_json_response tests/accounts/test_line_login.py::test_verify_line_id_token_rejects_non_object_json_response tests/accounts/test_line_login.py::test_line_login_rejects_inactive_user_without_creating_a_session -q
+FFF                                                                      [100%]
+3 failed in 0.21s
+```
+
+The malformed body leaked `json.JSONDecodeError`, the array body leaked
+`AttributeError` from `.get()`, and the inactive-user endpoint returned `200`
+instead of `403`.
+
+### GREEN (fresh)
+
+`verify_line_id_token` now turns invalid JSON and non-object JSON into
+`InvalidLineToken`; the existing missing-`sub` validation remains unchanged.
+`line_login` returns a generic `403` before calling `login()` for an inactive
+user, so no authenticated session is created.
+
+```text
+uv run pytest tests/accounts/test_line_login.py -q
+..........                                                               [100%]
+10 passed in 0.18s
+```
+
+### Final verification after review fixes (fresh)
+
+```text
+uv run pytest -q
+............                                                             [100%]
+12 passed in 0.20s
+
+uv run ruff check .
+All checks passed!
+
+DJANGO_SECRET_KEY=verification-secret uv run python manage.py check
+System check identified no issues (0 silenced).
+
+DJANGO_SECRET_KEY=verification-secret uv run python manage.py makemigrations --check --dry-run
+No changes detected
+
+git diff --check
+# no output
+```
+
+The migration consistency command repeated the documented local PostgreSQL
+availability warning before reporting no changes.

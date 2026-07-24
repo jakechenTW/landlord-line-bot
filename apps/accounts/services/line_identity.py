@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import json
 
 import httpx
 from django.conf import settings
@@ -24,7 +25,14 @@ def verify_line_id_token(id_token: str) -> LineIdentity:
     if response.status_code != 200:
         raise InvalidLineToken
 
-    payload = response.json()
+    try:
+        payload = response.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise InvalidLineToken from None
+
+    if not isinstance(payload, dict):
+        raise InvalidLineToken
+
     subject = payload.get("sub")
     if not isinstance(subject, str) or not subject:
         raise InvalidLineToken

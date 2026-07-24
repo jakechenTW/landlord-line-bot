@@ -46,6 +46,24 @@ def test_verify_line_id_token_rejects_invalid_token():
         raise AssertionError("Expected InvalidLineToken")
 
 
+@override_settings(LINE_LOGIN_CHANNEL_ID="1234567890")
+@respx.mock
+def test_verify_line_id_token_rejects_malformed_json_response():
+    respx.post("https://api.line.me/oauth2/v2.1/verify").respond(200, content=b"{")
+
+    with pytest.raises(InvalidLineToken):
+        verify_line_id_token("valid-token")
+
+
+@override_settings(LINE_LOGIN_CHANNEL_ID="1234567890")
+@respx.mock
+def test_verify_line_id_token_rejects_non_object_json_response():
+    respx.post("https://api.line.me/oauth2/v2.1/verify").respond(200, json=[])
+
+    with pytest.raises(InvalidLineToken):
+        verify_line_id_token("valid-token")
+
+
 @respx.mock
 def test_line_login_uses_verified_subject(client):
     respx.post("https://api.line.me/oauth2/v2.1/verify").respond(
@@ -65,6 +83,31 @@ def test_line_login_uses_verified_subject(client):
     assert response.wsgi_request.user == user
     assert user.display_name == "王小明"
     assert user.picture_url == "https://example.test/u.jpg"
+
+
+@respx.mock
+def test_line_login_rejects_inactive_user_without_creating_a_session(client):
+    user = get_user_model().objects.create_user(
+        line_subject="U123",
+        display_name="王小明",
+        is_active=False,
+    )
+    respx.post("https://api.line.me/oauth2/v2.1/verify").respond(
+        200,
+        json={"sub": "U123", "name": "王小明"},
+    )
+
+    response = client.post(
+        "/api/auth/line",
+        data={"id_token": "valid-token"},
+        content_type="application/json",
+    )
+
+    assert response.status_code == 403
+    assert response.json() == {"detail": "Account access is unavailable."}
+    assert response.wsgi_request.user.is_anonymous
+    assert "_auth_user_id" not in client.session
+    assert get_user_model().objects.get(pk=user.pk).is_active is False
 
 
 @respx.mock

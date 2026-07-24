@@ -35,5 +35,8 @@ def line_login(request: HttpRequest) -> JsonResponse:
         user.set_unusable_password()
         user.save(update_fields=["password"])
 
+    if not user.is_active:
+        return JsonResponse({"detail": "Account access is unavailable."}, status=403)
+
     login(request, user)
     return JsonResponse({"user_id": str(user.id)})
