@@ -1,12 +1,13 @@
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from unittest.mock import patch
 
 import pytest
+from django.test import override_settings
 from django.urls import reverse
 from django.utils import timezone
 
 from apps.leases.models import Lease, LeaseMember
-from apps.leases.services.invitations import IssuedInvitation
+from apps.leases.services.invitations import IssuedInvitation, issue_invitation
 from apps.leases.services.leases import create_lease
 
 
@@ -76,6 +77,16 @@ def test_create_lease_view_calls_service_not_orm(client, landlord):
     )
 
 
+def test_create_lease_rejects_unsupported_methods(client, landlord):
+    client.force_login(landlord)
+
+    response = client.put(reverse("app-lease-create"))
+
+    assert response.status_code == 405
+    assert response["Allow"] == "GET, POST"
+
+
+@override_settings(LIFF_APP_URL="https://liff.example/app/login?tracking=1#old-fragment")
 def test_invitation_plaintext_is_only_present_in_immediate_issue_response(client, landlord):
     lease = make_lease(landlord)
     issued = IssuedInvitation(
@@ -89,9 +100,11 @@ def test_invitation_plaintext_is_only_present_in_immediate_issue_response(client
         response = client.post(reverse("app-lease-invitation-issue", args=[lease.id]))
 
     assert response.status_code == 200
+    assert response["Cache-Control"] == "no-store"
     assert "ABCD2345" in response.content.decode()
     assert "unrecoverable-link-token" in response.content.decode()
-    assert "http://testserver/app/login?invite=unrecoverable-link-token" in response.content.decode()
+    assert "https://liff.example/app/login#invite=unrecoverable-link-token" in response.content.decode()
+    assert "?invite=" not in response.content.decode()
 
     dashboard = client.get(reverse("app-dashboard"))
     detail = client.get(reverse("app-lease-detail", args=[lease.id]))
@@ -100,3 +113,13 @@ def test_invitation_plaintext_is_only_present_in_immediate_issue_response(client
     assert "unrecoverable-link-token" not in dashboard.content.decode()
     assert "ABCD2345" not in detail.content.decode()
     assert "unrecoverable-link-token" not in detail.content.decode()
+
+
+def test_lease_detail_marks_expired_invitations(client, landlord):
+    lease = make_lease(landlord)
+    issue_invitation(lease=lease, actor=landlord, ttl=timedelta(seconds=-1))
+    client.force_login(landlord)
+
+    response = client.get(reverse("app-lease-detail", args=[lease.id]))
+
+    assert "已過期" in response.content.decode()

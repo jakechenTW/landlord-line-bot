@@ -4837,36 +4837,82 @@ function applyModule(module) {
 var liff = liff$1;
 
 // static/src/liff.ts
+var INVITATION_STORAGE_KEY = "liff-invitation-credential";
 function csrfToken() {
-  return document.cookie.split("; ").find((cookie) => cookie.startsWith("csrftoken="))?.split("=")[1];
+  const token = document.cookie.split("; ").find((cookie) => cookie.startsWith("csrftoken="))?.split("=")[1];
+  return token ? decodeURIComponent(token) : void 0;
 }
-async function bootstrap() {
+function cleanRedirectUri() {
+  const url = new URL(window.location.href);
+  url.search = "";
+  url.hash = "";
+  return url.toString();
+}
+function captureInvitationCredential() {
+  const credential = new URLSearchParams(window.location.hash.slice(1)).get("invite");
+  if (credential) {
+    history.replaceState(null, "", cleanRedirectUri());
+  }
+  return credential;
+}
+function isTerminalInvitationFailure(response) {
+  return response.status >= 400 && response.status < 500 && response.status !== 429;
+}
+async function bootstrap({
+  liffClient = liff,
+  fetcher = fetch,
+  navigate = (url) => window.location.assign(url)
+} = {}) {
+  const credential = captureInvitationCredential() ?? sessionStorage.getItem(INVITATION_STORAGE_KEY);
   const liffId = document.body.dataset.liffId;
   if (!liffId) {
     return;
   }
-  await liff.init({ liffId });
-  if (!liff.isLoggedIn()) {
-    liff.login({ redirectUri: window.location.href });
+  await liffClient.init({ liffId });
+  if (!liffClient.isLoggedIn()) {
+    if (credential) {
+      sessionStorage.setItem(INVITATION_STORAGE_KEY, credential);
+    }
+    liffClient.login({ redirectUri: cleanRedirectUri() });
     return;
   }
-  const idToken = liff.getIDToken();
+  const idToken = liffClient.getIDToken();
   if (!idToken) {
     throw new Error("LINE did not provide an ID token.");
   }
-  const response = await fetch("/api/auth/line", {
+  const headers = {
+    "Content-Type": "application/json",
+    "X-CSRFToken": csrfToken() ?? ""
+  };
+  const sessionResponse = await fetcher("/api/auth/line", {
     method: "POST",
     credentials: "same-origin",
-    headers: {
-      "Content-Type": "application/json",
-      "X-CSRFToken": csrfToken() ?? ""
-    },
+    headers,
     body: JSON.stringify({ id_token: idToken })
   });
-  if (!response.ok) {
+  if (!sessionResponse.ok) {
     throw new Error("LINE session authentication failed.");
   }
+  if (credential) {
+    const acceptanceResponse = await fetcher("/api/leases/invitations/accept", {
+      method: "POST",
+      credentials: "same-origin",
+      headers,
+      body: JSON.stringify({ credential })
+    });
+    if (acceptanceResponse.ok || isTerminalInvitationFailure(acceptanceResponse)) {
+      sessionStorage.removeItem(INVITATION_STORAGE_KEY);
+    } else {
+      throw new Error("Invitation acceptance is temporarily unavailable.");
+    }
+  }
   document.dispatchEvent(new CustomEvent("line-authenticated"));
-  window.location.assign("/app");
+  navigate("/app");
 }
 void bootstrap();
+export {
+  INVITATION_STORAGE_KEY,
+  bootstrap,
+  captureInvitationCredential,
+  cleanRedirectUri
+};

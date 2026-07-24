@@ -16,7 +16,7 @@
     <section class="card">
       <h2>邀請狀態</h2>
       {% for invitation in invitations %}
-        <p>{% if invitation.used_at %}已使用{% elif invitation.revoked_at %}已撤銷{% else %}待使用{% endif %}（{{ invitation.expires_at }} 到期）</p>
+        <p>{% if invitation.used_at %}已使用{% elif invitation.revoked_at %}已撤銷{% elif invitation.expires_at <= now %}已過期{% else %}待使用{% endif %}（{{ invitation.expires_at }} 到期）</p>
       {% empty %}<p>尚未發出邀請。</p>{% endfor %}
     </section>
   {% endif %}
