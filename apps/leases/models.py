@@ -99,3 +99,19 @@ class LeaseMember(models.Model):
                 name="unique_active_lease_member",
             )
         ]
+
+
+class Invitation(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    lease = models.ForeignKey(Lease, on_delete=models.CASCADE, related_name="invitations")
+    link_token_hash = models.CharField(max_length=64, unique=True)
+    short_code_hash = models.CharField(max_length=64, unique=True)
+    expires_at = models.DateTimeField()
+    used_at = models.DateTimeField(null=True, blank=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="issued_invitations",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
