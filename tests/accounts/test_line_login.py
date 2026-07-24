@@ -1,10 +1,16 @@
+import json
+from datetime import date, timedelta
+
 import respx
 import pytest
 from django.contrib.auth import get_user_model
-from django.test import override_settings
+from django.test import Client, override_settings
 from httpx import Response
 
 from apps.accounts.services.line_identity import InvalidLineToken, verify_line_id_token
+from apps.leases.models import LeaseMember
+from apps.leases.services.invitations import issue_invitation
+from apps.leases.services.leases import create_lease
 
 
 pytestmark = pytest.mark.django_db
@@ -168,3 +174,48 @@ def test_user_manager_creates_superuser_with_a_usable_password():
     assert user.is_staff is True
     assert user.is_superuser is True
     assert user.check_password("admin-password")
+
+
+@respx.mock
+def test_line_login_rotates_csrf_token_before_authenticated_invitation_acceptance():
+    landlord = get_user_model().objects.create_user(line_subject="landlord")
+    lease = create_lease(
+        landlord=landlord,
+        property_name="大安路套房",
+        address="台北市大安區大安路一段 1 號",
+        starts_on=date(2026, 8, 1),
+        ends_on=date(2027, 7, 31),
+        monthly_rent=18000,
+        deposit=36000,
+        due_day=5,
+    )
+    issued = issue_invitation(lease=lease, actor=landlord, ttl=timedelta(hours=24))
+    client = Client(enforce_csrf_checks=True)
+
+    shell_response = client.get("/app/login")
+    old_csrf_token = shell_response.cookies["csrftoken"].value
+    respx.post("https://api.line.me/oauth2/v2.1/verify").respond(
+        200,
+        json={"sub": "tenant", "name": "房客"},
+    )
+
+    login_response = client.post(
+        "/api/auth/line",
+        data=json.dumps({"id_token": "valid-token"}),
+        content_type="application/json",
+        HTTP_X_CSRFTOKEN=old_csrf_token,
+    )
+
+    refreshed_csrf_token = login_response.cookies["csrftoken"].value
+    assert login_response.status_code == 200
+    assert refreshed_csrf_token != old_csrf_token
+
+    acceptance_response = client.post(
+        "/api/leases/invitations/accept",
+        data=json.dumps({"credential": issued.link_token}),
+        content_type="application/json",
+        HTTP_X_CSRFTOKEN=refreshed_csrf_token,
+    )
+
+    assert acceptance_response.status_code == 201
+    assert LeaseMember.objects.get(lease=lease, user__line_subject="tenant").role == LeaseMember.Role.TENANT

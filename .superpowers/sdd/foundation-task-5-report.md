@@ -59,3 +59,28 @@
 - `npm test`: `1 passed` test file, `4 passed` tests.
 - `npm run typecheck`: passed.
 - `npm run build`: passed; bundled LIFF asset is 187.8 kB.
+
+## CSRF handoff fix evidence
+
+### Delivered fixes
+
+- The LIFF client dispatches `line-authenticated` immediately after successful `/api/auth/line` completion, before invitation acceptance.
+- Each POST constructs headers independently from the current `csrftoken` cookie. This makes the invitation-acceptance request use Django's post-login rotated CSRF token rather than the login request's token.
+- Invitation credentials are now cleared only after acceptance success or the endpoint's explicit unavailable response (`410`). Generic `403`, CSRF/auth failures, server errors, and network failures leave the credential available for a later retry.
+
+### RED / GREEN
+
+- RED frontend: `npm test` produced 2 expected failures: `line-authenticated` had not fired before the acceptance request, and a generic 403 resolved/cleared rather than preserving the credential.
+- The new Django CSRF integration test passed against the existing server-side login behavior: it uses `Client(enforce_csrf_checks=True)`, gets the LIFF shell token, authenticates through a mocked LINE verification response, observes Django's rotated CSRF cookie, and accepts an actual invitation using the refreshed token.
+- GREEN focused frontend: `5 passed` tests, including cookie rotation between mocked fetch responses, fresh acceptance headers, event timing, and 403 preservation.
+- GREEN focused Django: `tests/accounts/test_line_login.py` reported `11 passed in 0.20s`.
+
+### Final verification
+
+- `uv run pytest -q`: `51 passed in 0.44s`.
+- `DJANGO_SECRET_KEY=verification-only-secret uv run python manage.py check`: `System check identified no issues (0 silenced).`
+- `uv run ruff check .`: `All checks passed!`
+- `DJANGO_SETTINGS_MODULE=config.settings.test uv run python manage.py makemigrations --check --dry-run`: `No changes detected`.
+- `npm test`: `1 passed` test file, `5 passed` tests.
+- `npm run typecheck`: passed.
+- `npm run build`: passed; bundled LIFF asset is 187.8 kB.

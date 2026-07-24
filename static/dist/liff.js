@@ -4855,8 +4855,14 @@ function captureInvitationCredential() {
   }
   return credential;
 }
+function invitationHeaders() {
+  return {
+    "Content-Type": "application/json",
+    "X-CSRFToken": csrfToken() ?? ""
+  };
+}
 function isTerminalInvitationFailure(response) {
-  return response.status >= 400 && response.status < 500 && response.status !== 429;
+  return response.status === 410;
 }
 async function bootstrap({
   liffClient = liff,
@@ -4880,24 +4886,21 @@ async function bootstrap({
   if (!idToken) {
     throw new Error("LINE did not provide an ID token.");
   }
-  const headers = {
-    "Content-Type": "application/json",
-    "X-CSRFToken": csrfToken() ?? ""
-  };
   const sessionResponse = await fetcher("/api/auth/line", {
     method: "POST",
     credentials: "same-origin",
-    headers,
+    headers: invitationHeaders(),
     body: JSON.stringify({ id_token: idToken })
   });
   if (!sessionResponse.ok) {
     throw new Error("LINE session authentication failed.");
   }
+  document.dispatchEvent(new CustomEvent("line-authenticated"));
   if (credential) {
     const acceptanceResponse = await fetcher("/api/leases/invitations/accept", {
       method: "POST",
       credentials: "same-origin",
-      headers,
+      headers: invitationHeaders(),
       body: JSON.stringify({ credential })
     });
     if (acceptanceResponse.ok || isTerminalInvitationFailure(acceptanceResponse)) {
@@ -4906,7 +4909,6 @@ async function bootstrap({
       throw new Error("Invitation acceptance is temporarily unavailable.");
     }
   }
-  document.dispatchEvent(new CustomEvent("line-authenticated"));
   navigate("/app");
 }
 void bootstrap();
