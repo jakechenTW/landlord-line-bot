@@ -195,3 +195,6 @@ cython_debug/
 
 # Superpowers visual brainstorming sessions
 .superpowers/
+
+# Local Git worktrees
+.worktrees/
