@@ -2,14 +2,15 @@ import json
 from datetime import date, timedelta
 
 import pytest
-from django.core.cache import cache
 from django.core.exceptions import PermissionDenied
+from django.utils import timezone
 
 from apps.audit.models import AuditEvent
-from apps.leases.models import Invitation, LeaseMember
+from apps.leases.models import Invitation, InvitationAttemptBucket, LeaseMember
 from apps.leases.services.invitations import (
     InvitationUnavailable,
     accept_invitation,
+    consume_short_code_attempt,
     issue_invitation,
     revoke_invitation,
 )
@@ -17,11 +18,6 @@ from apps.leases.services.leases import create_lease
 
 
 pytestmark = pytest.mark.django_db
-
-
-@pytest.fixture(autouse=True)
-def clear_invitation_rate_limit_cache():
-    cache.clear()
 
 
 @pytest.fixture
@@ -82,6 +78,7 @@ def test_issue_revoke_and_accept_endpoints(client, landlord, tenant, lease):
 
     assert issue_response.status_code == 201
     issued = issue_response.json()
+    assert issued["expires_at"].endswith("+08:00")
     revoke_response = client.post(f"/api/leases/invitations/{issued['invitation_id']}/revoke")
     assert revoke_response.status_code == 204
 
@@ -96,6 +93,7 @@ def test_issue_revoke_and_accept_endpoints(client, landlord, tenant, lease):
 
 def test_short_code_acceptance_is_rate_limited_but_link_tokens_are_not(client, landlord, tenant, lease):
     client.force_login(tenant)
+    issued = issue_invitation(lease=lease, actor=landlord, ttl=timedelta(hours=24))
     for _ in range(5):
         response = client.post(
             "/api/leases/invitations/accept",
@@ -105,18 +103,86 @@ def test_short_code_acceptance_is_rate_limited_but_link_tokens_are_not(client, l
         assert response.status_code == 410
     response = client.post(
         "/api/leases/invitations/accept",
-        data=json.dumps({"credential": "ABCDEFGH"}),
+        data=json.dumps({"credential": issued.short_code}),
         content_type="application/json",
     )
     assert response.status_code == 429
+    assert Invitation.objects.get(id=issued.invitation_id).used_at is None
 
-    issued = issue_invitation(lease=lease, actor=landlord, ttl=timedelta(hours=24))
     response = client.post(
         "/api/leases/invitations/accept",
         data=json.dumps({"credential": issued.link_token}),
         content_type="application/json",
     )
     assert response.status_code == 201
+
+
+def test_attempt_consumption_limits_session_and_ip_buckets_atomically():
+    for _ in range(5):
+        assert consume_short_code_attempt(session_key="session-one", ip_address="10.0.0.1")
+
+    assert not consume_short_code_attempt(session_key="session-two", ip_address="10.0.0.1")
+    assert not consume_short_code_attempt(session_key="session-one", ip_address="10.0.0.2")
+    assert consume_short_code_attempt(session_key="session-two", ip_address="10.0.0.2")
+    assert sorted(InvitationAttemptBucket.objects.values_list("attempt_count", flat=True)) == [1, 1, 5, 5]
+
+
+def test_attempt_window_resets_after_fifteen_minutes():
+    window_start = timezone.now()
+    for _ in range(5):
+        assert consume_short_code_attempt(
+            session_key="session-one",
+            ip_address="10.0.0.1",
+            now=window_start,
+        )
+
+    assert not consume_short_code_attempt(
+        session_key="session-one",
+        ip_address="10.0.0.1",
+        now=window_start,
+    )
+    assert consume_short_code_attempt(
+        session_key="session-one",
+        ip_address="10.0.0.1",
+        now=window_start + timedelta(minutes=15),
+    )
+    assert set(InvitationAttemptBucket.objects.values_list("attempt_count", flat=True)) == {1}
+
+
+def test_expired_invitation_cannot_be_accepted(landlord, tenant, lease):
+    issued = issue_invitation(lease=lease, actor=landlord, ttl=timedelta(seconds=-1))
+
+    with pytest.raises(InvitationUnavailable):
+        accept_invitation(credential=issued.short_code, user=tenant)
+
+
+def test_issued_expiry_is_taipei_local_while_database_storage_is_utc(landlord, lease):
+    issued = issue_invitation(lease=lease, actor=landlord, ttl=timedelta(hours=24))
+
+    assert issued.expires_at.utcoffset() == timedelta(hours=8)
+    assert Invitation.objects.get(id=issued.invitation_id).expires_at.utcoffset() == timedelta(0)
+
+
+def test_existing_member_cannot_accept_another_invitation(landlord, tenant, lease):
+    LeaseMember.objects.create(lease=lease, user=tenant, role=LeaseMember.Role.TENANT)
+    issued = issue_invitation(lease=lease, actor=landlord, ttl=timedelta(hours=24))
+
+    with pytest.raises(InvitationUnavailable):
+        accept_invitation(credential=issued.short_code, user=tenant)
+
+
+def test_existing_member_accept_endpoint_returns_unavailable(client, landlord, tenant, lease):
+    LeaseMember.objects.create(lease=lease, user=tenant, role=LeaseMember.Role.TENANT)
+    issued = issue_invitation(lease=lease, actor=landlord, ttl=timedelta(hours=24))
+    client.force_login(tenant)
+
+    response = client.post(
+        "/api/leases/invitations/accept",
+        data=json.dumps({"credential": issued.short_code}),
+        content_type="application/json",
+    )
+
+    assert response.status_code == 410
 
 
 def test_invitations_store_only_hashes_and_audit_each_lifecycle_action(landlord, tenant, lease):

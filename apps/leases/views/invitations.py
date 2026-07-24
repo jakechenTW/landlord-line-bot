@@ -2,7 +2,6 @@ import json
 from datetime import timedelta
 
 from django.contrib.auth.decorators import login_required
-from django.core.cache import cache
 from django.http import HttpRequest, JsonResponse
 from django.shortcuts import get_object_or_404
 from django.views.decorators.http import require_POST
@@ -11,14 +10,11 @@ from apps.leases.models import Lease
 from apps.leases.services.invitations import (
     InvitationUnavailable,
     accept_invitation,
+    consume_short_code_attempt,
     is_short_code_credential,
     issue_invitation,
     revoke_invitation,
 )
-
-
-SHORT_CODE_ATTEMPT_LIMIT = 5
-SHORT_CODE_ATTEMPT_WINDOW_SECONDS = 15 * 60
 
 
 def _json_body(request: HttpRequest) -> dict | None:
@@ -29,29 +25,12 @@ def _json_body(request: HttpRequest) -> dict | None:
     return payload if isinstance(payload, dict) else None
 
 
-def _short_code_attempt_keys(request: HttpRequest) -> tuple[str, str]:
+def _short_code_attempt_identifiers(request: HttpRequest) -> tuple[str, str]:
     if request.session.session_key is None:
         request.session.save()
     session_key = request.session.session_key
     ip_address = request.META.get("REMOTE_ADDR", "unknown")
-    return (
-        f"invitation-short-code-session:{session_key}",
-        f"invitation-short-code-ip:{ip_address}",
-    )
-
-
-def _short_code_is_rate_limited(request: HttpRequest) -> bool:
-    return any(cache.get(key, 0) >= SHORT_CODE_ATTEMPT_LIMIT for key in _short_code_attempt_keys(request))
-
-
-def _record_short_code_attempt(request: HttpRequest) -> None:
-    for key in _short_code_attempt_keys(request):
-        if cache.add(key, 1, timeout=SHORT_CODE_ATTEMPT_WINDOW_SECONDS):
-            continue
-        try:
-            cache.incr(key)
-        except ValueError:
-            cache.set(key, 1, timeout=SHORT_CODE_ATTEMPT_WINDOW_SECONDS)
+    return session_key, ip_address
 
 
 @login_required
@@ -98,10 +77,10 @@ def accept(request: HttpRequest) -> JsonResponse:
         return JsonResponse({"detail": "credential is required."}, status=400)
 
     is_short_code = is_short_code_credential(credential)
-    if is_short_code and _short_code_is_rate_limited(request):
-        return JsonResponse({"detail": "Too many invitation attempts."}, status=429)
     if is_short_code:
-        _record_short_code_attempt(request)
+        session_key, ip_address = _short_code_attempt_identifiers(request)
+        if not consume_short_code_attempt(session_key=session_key, ip_address=ip_address):
+            return JsonResponse({"detail": "Too many invitation attempts."}, status=429)
 
     try:
         member = accept_invitation(credential=credential, user=request.user)

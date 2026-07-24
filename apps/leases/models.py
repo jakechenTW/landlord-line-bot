@@ -115,3 +115,9 @@ class Invitation(models.Model):
         related_name="issued_invitations",
     )
     created_at = models.DateTimeField(auto_now_add=True)
+
+
+class InvitationAttemptBucket(models.Model):
+    bucket_key_hash = models.CharField(max_length=64, unique=True)
+    attempt_count = models.PositiveSmallIntegerField(default=0)
+    window_started_at = models.DateTimeField()
