@@ -1,9 +1,19 @@
 from django.urls import include, path
 
 from apps.core.views import healthz
+from apps.leases.views import dashboard, leases
 
 urlpatterns = [
     path("healthz", healthz),
     path("api/auth/", include("apps.accounts.urls")),
     path("api/leases/", include("apps.leases.urls")),
+    path("app", dashboard.dashboard, name="app-dashboard"),
+    path("app/login", dashboard.liff_login, name="app-liff-login"),
+    path("app/leases/new", leases.create, name="app-lease-create"),
+    path("app/leases/<uuid:lease_id>", leases.detail, name="app-lease-detail"),
+    path(
+        "app/leases/<uuid:lease_id>/invitations",
+        leases.issue_invitation_view,
+        name="app-lease-invitation-issue",
+    ),
 ]

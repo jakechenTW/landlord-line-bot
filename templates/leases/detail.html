@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+
+{% block title %}{{ lease.property.name }}{% endblock %}
+
+{% block content %}
+  <p><a href="{% url 'app-dashboard' %}">返回我的租約</a></p>
+  <article class="card">
+    <h1>{{ lease.property.name }}</h1>
+    <p>{{ lease.property.address }}</p>
+    <p>{{ lease.starts_on }} 至 {{ lease.ends_on }}</p>
+  </article>
+  {% if membership.role == 'landlord' %}
+    <form method="post" action="{% url 'app-lease-invitation-issue' lease.id %}">
+      {% csrf_token %}<button class="button" type="submit">邀請房客</button>
+    </form>
+    <section class="card">
+      <h2>邀請狀態</h2>
+      {% for invitation in invitations %}
+        <p>{% if invitation.used_at %}已使用{% elif invitation.revoked_at %}已撤銷{% else %}待使用{% endif %}（{{ invitation.expires_at }} 到期）</p>
+      {% empty %}<p>尚未發出邀請。</p>{% endfor %}
+    </section>
+  {% endif %}
+{% endblock %}

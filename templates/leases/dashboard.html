@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+
+{% block title %}我的租約{% endblock %}
+
+{% block content %}
+  <h1>我的租約</h1>
+  <a class="button" href="{% url 'app-lease-create' %}">建立租約</a>
+
+  <section>
+    <h2>我是房東</h2>
+    {% for membership in landlord_memberships %}
+      <article class="card"><a href="{% url 'app-lease-detail' membership.lease.id %}">{{ membership.lease.property.name }}</a><br>{{ membership.lease.ends_on }}</article>
+    {% empty %}<p>目前沒有房東租約。</p>{% endfor %}
+  </section>
+
+  <section>
+    <h2>我是房客</h2>
+    {% for membership in tenant_memberships %}
+      <article class="card"><a href="{% url 'app-lease-detail' membership.lease.id %}">{{ membership.lease.property.name }}</a><br>{{ membership.lease.ends_on }}</article>
+    {% empty %}<p>目前沒有房客租約。</p>{% endfor %}
+  </section>
+{% endblock %}

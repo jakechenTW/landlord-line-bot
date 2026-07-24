@@ -1,0 +1,14 @@
+{
+  "private": true,
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "esbuild static/src/liff.ts --bundle --format=esm --target=es2022 --outfile=static/dist/liff.js"
+  },
+  "dependencies": {
+    "@line/liff": "^2.27.2"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.10",
+    "typescript": "^5.9.3"
+  }
+}

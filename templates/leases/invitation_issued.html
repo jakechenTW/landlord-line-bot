@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+
+{% block title %}邀請已建立{% endblock %}
+
+{% block content %}
+  <h1>邀請已建立</h1>
+  <p>請立即複製並安全地傳送給房客；離開本頁後無法再次查看邀請碼。</p>
+  <article class="card"><strong>LIFF 邀請連結</strong><br><code>{{ invite_url }}</code></article>
+  <article class="card"><strong>短邀請碼</strong><br><code>{{ short_code }}</code></article>
+  <p>有效至 {{ expires_at }}。</p>
+  <a class="button" href="{% url 'app-lease-detail' lease.id %}">返回租約</a>
+{% endblock %}

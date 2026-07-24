@@ -1,0 +1,24 @@
+{% load static %}
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{% block title %}租屋管家{% endblock %}</title>
+    <style>
+      :root { color-scheme: light; font-family: system-ui, sans-serif; }
+      body { background: #f5f7fb; color: #182230; margin: 0; }
+      main { margin: auto; max-width: 42rem; padding: 1rem; }
+      .card { background: #fff; border-radius: 12px; box-shadow: 0 1px 3px #1822301a; margin: .75rem 0; padding: 1rem; }
+      .button { background: #06c755; border: 0; border-radius: 8px; color: #fff; display: inline-block; font: inherit; padding: .7rem 1rem; text-decoration: none; }
+      label { display: block; font-weight: 600; margin-top: .8rem; }
+      input { box-sizing: border-box; font: inherit; margin-top: .3rem; padding: .55rem; width: 100%; }
+      .errorlist { color: #b42318; }
+      code { overflow-wrap: anywhere; }
+    </style>
+  </head>
+  <body{% if liff_id %} data-liff-id="{{ liff_id }}"{% endif %}>
+    <main>{% block content %}{% endblock %}</main>
+    {% if liff_id %}<script type="module" src="{% static 'dist/liff.js' %}"></script>{% endif %}
+  </body>
+</html>

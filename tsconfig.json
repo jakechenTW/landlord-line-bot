@@ -1,0 +1,12 @@
+{
+  "compilerOptions": {
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "target": "ES2022",
+    "outDir": "static/dist",
+    "rootDir": "static/src",
+    "skipLibCheck": true
+  },
+  "include": ["static/src/**/*.ts"]
+}
