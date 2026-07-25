@@ -25,6 +25,7 @@ INSTALLED_APPS = [
     "apps.core.apps.CoreConfig",
     "apps.documents.apps.DocumentsConfig",
     "apps.leases.apps.LeasesConfig",
+    "apps.maintenance.apps.MaintenanceConfig",
     "apps.notifications.apps.NotificationsConfig",
     "apps.rent.apps.RentConfig",
     "apps.linebot.apps.LineBotConfig",
