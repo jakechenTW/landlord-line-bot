@@ -127,7 +127,7 @@ Repository tests parse both workflow files with PyYAML and assert:
 Local verification runs the workflow contract tests, the complete Python test
 suite, Ruff, mypy, npm tests, npm typechecking, the frontend build, and a local
 Docker build. GitHub is the final integration environment for hosted-runner
-syntax, registry publication, attestations, and release creation.
+syntax, registry publication, and release creation.
 
 ## Documentation
 
