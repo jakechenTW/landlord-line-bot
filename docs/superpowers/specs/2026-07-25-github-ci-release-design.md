@@ -48,9 +48,10 @@ independent checks can run concurrently. The Docker build depends on both
 language jobs and proves the exact production packaging path after all source
 checks pass. Dependency and Docker layer caches reduce repeated work.
 
-The workflow uses least-privilege `contents: read` permissions. Third-party and
-GitHub-maintained actions are referenced by stable major versions, matching the
-approved maintainability trade-off.
+The workflow uses least-privilege `contents: read` permissions. GitHub and
+Docker actions are referenced by stable major versions. `astral-sh/setup-uv`
+is pinned to the immutable commit for v8.1.0 because that project does not
+publish a movable `v8` major tag.
 
 ## Release behavior
 

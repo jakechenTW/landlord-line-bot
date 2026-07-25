@@ -24,7 +24,14 @@
 - The checkout-free GitHub Release job sets `GH_REPO` to
   `${{ github.repository }}` so GitHub CLI targets the triggering repository.
 - No production application secret or custom registry secret is used.
-- GitHub Actions are referenced by current stable major versions: `actions/checkout@v6`, `actions/setup-python@v6`, `actions/setup-node@v6`, `astral-sh/setup-uv@v8`, `docker/login-action@v4`, `docker/setup-qemu-action@v4`, `docker/setup-buildx-action@v4`, `docker/metadata-action@v6`, and `docker/build-push-action@v7`.
+- GitHub and Docker Actions are referenced by current stable major versions:
+  `actions/checkout@v6`, `actions/setup-python@v6`,
+  `actions/setup-node@v6`, `docker/login-action@v4`,
+  `docker/setup-qemu-action@v4`, `docker/setup-buildx-action@v4`,
+  `docker/metadata-action@v6`, and `docker/build-push-action@v7`.
+- `astral-sh/setup-uv` is pinned to
+  `08807647e7069bb48b6ef5acd8ec9567f424441b` (v8.1.0) because the action
+  does not publish a movable `v8` major tag.
 - Python and frontend validation logic is defined once in `.github/workflows/_quality.yml` and called by both entry workflows.
 - Human-facing deployment prose is reviewed directly; automated tests cover machine-readable workflow behavior rather than exact documentation wording.
 
@@ -156,7 +163,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
-      - uses: astral-sh/setup-uv@v8
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
         with:
           version: "0.9.17"
           enable-cache: true

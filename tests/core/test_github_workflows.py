@@ -7,6 +7,9 @@ import yaml
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW_ROOT = PROJECT_ROOT / ".github" / "workflows"
 CANONICAL_IMAGE = "ghcr.io/jakechentw/landlord-line-bot"
+PINNED_SETUP_UV = (
+    "astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b"
+)
 
 
 def load_workflow(name: str) -> dict[str, object]:
@@ -68,12 +71,16 @@ def test_ci_runs_all_language_and_container_checks():
     assert build_step["with"]["push"] == "false"
 
 
-def test_ci_actions_use_stable_major_versions():
+def test_ci_actions_use_approved_versions():
     workflows = (load_workflow("_quality.yml"), load_workflow("ci.yml"))
     actions = set().union(*(used_actions(workflow) for workflow in workflows))
 
-    assert actions
-    assert all(re.fullmatch(r"[^@]+@v[1-9][0-9]*", action) for action in actions)
+    assert PINNED_SETUP_UV in actions
+    assert all(
+        action == PINNED_SETUP_UV
+        or re.fullmatch(r"[^@]+@v[1-9][0-9]*", action)
+        for action in actions
+    )
 
 
 def test_release_trigger_permissions_and_dependency_chain():
