@@ -14,6 +14,7 @@ from apps.documents.storage import (
     delete_private_file,
     store_private_file,
 )
+from apps.documents.validators import validate_upload
 from apps.maintenance.models import MaintenanceAttachment
 from apps.maintenance.services.access import (
     locked_persisted_request,
@@ -134,6 +135,11 @@ def _validate_jpeg_structure(content):
 
 
 def _validated_image(file):
+    validate_upload(
+        file=file,
+        allowed_types={"image/jpeg", "image/png"},
+        max_bytes=MAX_ATTACHMENT_SIZE,
+    )
     content = _read_bounded(file)
     if content.startswith(PNG_SIGNATURE):
         _validate_png_structure(content)

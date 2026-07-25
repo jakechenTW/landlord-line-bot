@@ -9,6 +9,7 @@ from django.utils import timezone
 
 from apps.audit.services import record_event
 from apps.documents.storage import delete_private_file, store_private_file
+from apps.documents.validators import validate_upload
 from apps.leases.authorization import require_lease_role
 from apps.leases.middleware import LeaseReadOnly
 from apps.leases.models import Lease, LeaseMember
@@ -114,20 +115,14 @@ def change_period(*, period, actor, due_on=None, amount=None, paused=None):
 
 
 def _read_proof(proof_file):
+    validate_upload(
+        file=proof_file,
+        allowed_types=ALLOWED_PROOF_CONTENT_TYPES,
+        max_bytes=MAX_PROOF_SIZE,
+    )
     content_type = getattr(proof_file, "content_type", None)
-    if content_type not in ALLOWED_PROOF_CONTENT_TYPES:
-        raise ValidationError({"proof_file": "Only JPEG and PNG files are supported."})
-    try:
-        proof_file.seek(0)
-    except (AttributeError, OSError):
-        pass
+    proof_file.seek(0)
     content = proof_file.read(MAX_PROOF_SIZE + 1)
-    if not content:
-        raise ValidationError({"proof_file": "The proof file must not be empty."})
-    if len(content) > MAX_PROOF_SIZE:
-        raise ValidationError(
-            {"proof_file": "The proof file must not exceed 8 MiB."}
-        )
     return content, content_type
 
 

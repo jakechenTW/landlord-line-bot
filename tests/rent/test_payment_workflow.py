@@ -1,5 +1,6 @@
 import hashlib
 from datetime import date, datetime, timedelta
+from io import BytesIO
 from uuid import UUID
 
 import pytest
@@ -7,6 +8,7 @@ from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import transaction
 from django.utils import timezone
+from PIL import Image
 
 from apps.audit.models import AuditEvent
 from apps.documents.storage import StoredObject
@@ -320,8 +322,24 @@ def test_returned_report_allows_a_new_report_and_keeps_history(period, users):
     assert second.status == PaymentReport.Status.SUBMITTED
 
 
-def _proof(content=b"proof", content_type="image/jpeg"):
+def _image_bytes(format_):
+    content = BytesIO()
+    Image.new("RGB", (1, 1), "white").save(content, format=format_)
+    return content.getvalue()
+
+
+VALID_JPEG_PROOF = _image_bytes("JPEG")
+VALID_PNG_PROOF = _image_bytes("PNG")
+
+
+def _proof(content=None, content_type="image/jpeg"):
     suffix = "jpg" if content_type == "image/jpeg" else "png"
+    if content is None:
+        content = (
+            VALID_JPEG_PROOF
+            if content_type == "image/jpeg"
+            else VALID_PNG_PROOF
+        )
     return SimpleUploadedFile(f"proof.{suffix}", content, content_type=content_type)
 
 
@@ -354,11 +372,11 @@ def test_optional_proof_is_stored_privately_after_authorization(
 
     assert calls[0][0].startswith(f"leases/{period.lease_id}/payment-proofs/")
     UUID(calls[0][0].rsplit("/", 1)[1])
-    assert calls[0][1:] == (b"proof", "image/jpeg")
+    assert calls[0][1:] == (VALID_JPEG_PROOF, "image/jpeg")
     assert report.proof_storage_key == calls[0][0]
     assert report.proof_content_type == "image/jpeg"
-    assert report.proof_size == 5
-    assert report.proof_sha256 == hashlib.sha256(b"proof").hexdigest()
+    assert report.proof_size == len(VALID_JPEG_PROOF)
+    assert report.proof_sha256 == hashlib.sha256(VALID_JPEG_PROOF).hexdigest()
     assert LeaseDocument.objects.count() == 0
 
 
@@ -457,8 +475,8 @@ def test_successful_outer_commit_uploads_and_finalizes_proof(
     report.refresh_from_db()
     assert len(calls) == 1
     assert report.proof_storage_key == calls[0][0]
-    assert report.proof_size == 5
-    assert report.proof_sha256 == hashlib.sha256(b"proof").hexdigest()
+    assert report.proof_size == len(VALID_JPEG_PROOF)
+    assert report.proof_sha256 == hashlib.sha256(VALID_JPEG_PROOF).hexdigest()
     assert not PaymentProofStaging.objects.filter(pk=staging_id).exists()
 
 
@@ -485,7 +503,7 @@ def test_upload_failure_retains_retryable_staging_without_metadata(
     assert report.proof_size is None
     assert staging.attempts == 1
     assert staging.last_error
-    assert decrypt_staged_proof(staging=staging) == b"proof"
+    assert decrypt_staged_proof(staging=staging) == VALID_JPEG_PROOF
 
 
 @pytest.mark.django_db
@@ -525,7 +543,7 @@ def test_finalize_payment_proof_is_retryable_and_idempotent(
 
     report.refresh_from_db()
     assert calls == [report.proof_storage_key]
-    assert report.proof_sha256 == hashlib.sha256(b"proof").hexdigest()
+    assert report.proof_sha256 == hashlib.sha256(VALID_JPEG_PROOF).hexdigest()
     assert not PaymentProofStaging.objects.filter(pk=staging_id).exists()
 
 

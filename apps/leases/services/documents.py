@@ -6,6 +6,7 @@ from django.db import transaction
 
 from apps.audit.services import record_event
 from apps.documents.storage import delete_private_file, store_private_file
+from apps.documents.validators import validate_upload
 from apps.leases.authorization import require_lease_document_member, require_lease_role
 from apps.leases.contracts.registry import is_registered_template_version
 from apps.leases.models import (
@@ -27,19 +28,15 @@ def _validate_choice(*, value: str, choices: type, field_name: str) -> None:
 
 
 def _validated_file_bytes(*, file) -> tuple[bytes, str]:
+    validate_upload(
+        file=file,
+        allowed_types=ALLOWED_CONTENT_TYPES,
+        max_bytes=MAX_FILE_SIZE,
+    )
     content_type = getattr(file, "content_type", None)
-    if content_type not in ALLOWED_CONTENT_TYPES:
-        raise ValidationError({"file": "Only PDF, JPEG, and PNG files are supported."})
 
-    try:
-        file.seek(0)
-    except (AttributeError, OSError):
-        pass
+    file.seek(0)
     content = file.read(MAX_FILE_SIZE + 1)
-    if not content:
-        raise ValidationError({"file": "The file must not be empty."})
-    if len(content) > MAX_FILE_SIZE:
-        raise ValidationError({"file": "The file must not exceed 10 MiB."})
     return content, content_type
 
 

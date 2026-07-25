@@ -72,8 +72,8 @@ def stored_uploads(monkeypatch):
 @pytest.mark.parametrize(
     ("format_", "declared_type", "expected_type"),
     [
-        ("JPEG", "image/png", "image/jpeg"),
-        ("PNG", "application/octet-stream", "image/png"),
+        ("JPEG", "image/jpeg", "image/jpeg"),
+        ("PNG", "image/png", "image/png"),
     ],
 )
 def test_tenant_and_landlord_upload_detected_images_with_exact_metadata(
@@ -296,6 +296,9 @@ def test_image_validation_and_storage_run_before_final_lock_and_outside_service_
     original_image_open = attachment_services.Image.open
 
     class ObservedFile(BytesIO):
+        name = "photo.png"
+        content_type = "image/png"
+
         def read(self, size=-1):
             assert len(connection.atomic_blocks) == baseline_atomic_depth
             assert not final_lock_started
@@ -380,8 +383,14 @@ def test_oversized_image_read_is_bounded_and_rejected_before_storage(
     maintenance_request, maintenance_users, monkeypatch
 ):
     class OversizedFile:
+        name = "photo.jpg"
+        content_type = "image/jpeg"
+
         def __init__(self):
             self.read_sizes = []
+
+        def tell(self):
+            return 0
 
         def seek(self, offset):
             assert offset == 0
@@ -394,7 +403,7 @@ def test_oversized_image_read_is_bounded_and_rejected_before_storage(
     store = Mock()
     monkeypatch.setattr(attachment_services, "store_private_file", store)
 
-    with pytest.raises(ValidationError, match="8 MiB"):
+    with pytest.raises(ValidationError, match="allowed size"):
         add_attachment(
             request=maintenance_request,
             actor=maintenance_users["tenant"],

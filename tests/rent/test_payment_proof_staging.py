@@ -23,7 +23,7 @@ from apps.rent.services.payments import (
 )
 from apps.rent.services.proof_crypto import decrypt_staged_proof, staging_aad
 from apps.rent.tasks import retry_payment_proof_staging
-from tests.rent.test_payment_workflow import _proof
+from tests.rent.test_payment_workflow import VALID_JPEG_PROOF, _proof
 
 
 @pytest.fixture
@@ -63,7 +63,7 @@ def payment_context(django_user_model):
 @pytest.mark.django_db
 def test_staging_encrypts_proof_at_rest(payment_context):
     period, users = payment_context
-    plaintext = b"bank-transfer-proof"
+    plaintext = VALID_JPEG_PROOF
     report_payment(
         period=period,
         actor=users["tenant"],
@@ -457,7 +457,7 @@ def test_successful_retry_decrypts_and_uploads_once(payment_context, monkeypatch
     assert finalize_payment_proof(staging_id=staging.id) == "missing"
 
     report.refresh_from_db()
-    assert calls == [b"proof"]
+    assert calls == [VALID_JPEG_PROOF]
     assert report.proof_storage_key == staging.storage_key
 
 
