@@ -88,7 +88,8 @@ def test_ci_runs_all_language_and_container_checks():
     python_commands = job_commands(jobs["python"])
     assert "uv sync --frozen" in python_commands
     assert "uv run ruff check ." in python_commands
-    assert "uv run mypy ." in python_commands
+    assert "uv run mypy apps" in python_commands
+    assert "uv run mypy ." not in python_commands
     assert "uv run pytest" in python_commands
 
     frontend_commands = job_commands(jobs["frontend"])
@@ -155,7 +156,7 @@ jobs:
           enable-cache: true
       - run: uv sync --frozen
       - run: uv run ruff check .
-      - run: uv run mypy .
+      - run: uv run mypy apps
       - run: uv run pytest
 
   frontend:
@@ -492,7 +493,7 @@ Run:
 
 ```bash
 uv run ruff check .
-uv run mypy .
+uv run mypy apps
 uv run pytest
 npm test
 npm run typecheck

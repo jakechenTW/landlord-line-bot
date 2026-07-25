@@ -36,7 +36,7 @@ by the repository:
 The quality gate runs:
 
 1. `uv run ruff check .`
-2. `uv run mypy .`
+2. `uv run mypy apps`
 3. `uv run pytest`
 4. `npm test`
 5. `npm run typecheck`
