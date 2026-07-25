@@ -1,4 +1,5 @@
 from io import BytesIO
+import traceback
 
 import pytest
 from django.core.exceptions import ValidationError
@@ -159,3 +160,27 @@ def test_validate_upload_rejects_ordinary_file_method_failures(
 
     assert set(caught.value.message_dict) == {"file"}
     assert "sensitive" not in str(caught.value)
+
+
+def test_validate_upload_suppresses_file_method_exception_context():
+    secret = "signed_url=https://private.example/read-secret"
+
+    class BrokenFile(BytesIO):
+        name = "proof.pdf"
+        content_type = "application/pdf"
+
+        def read(self, size=-1):
+            raise RuntimeError(secret)
+
+    with pytest.raises(ValidationError) as caught:
+        validate_upload(
+            file=BrokenFile(b"%PDF-valid"),
+            allowed_types={"application/pdf"},
+            max_bytes=100,
+        )
+
+    rendered_traceback = "".join(
+        traceback.format_exception(caught.value)
+    )
+    assert secret not in rendered_traceback
+    assert caught.value.__suppress_context__ is True

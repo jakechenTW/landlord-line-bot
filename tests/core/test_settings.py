@@ -1,11 +1,26 @@
 import json
 import os
+import re
 import subprocess
 import sys
+from pathlib import Path
+from urllib.parse import urlsplit
 
 from django.conf import settings
 from django.test import override_settings
 from django.urls import reverse
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _directive(policy, name):
+    directive = next(
+        item.strip()
+        for item in policy.split(";")
+        if item.strip().startswith(f"{name} ")
+    )
+    return set(directive.split()[1:])
 
 
 def test_base_settings_require_django_secret_key():
@@ -106,3 +121,43 @@ def test_liff_page_response_allows_bundled_static_script_and_line_runtime(client
     assert "connect-src 'self' https://api.line.me https://liff.line.me" in policy
     assert "frame-src https://access.line.me https://liff.line.me" in policy
     assert "img-src 'self' data: https://profile.line-scdn.net" in policy
+
+
+def test_csp_covers_pinned_liff_init_transports_from_built_bundle():
+    bundle = (PROJECT_ROOT / "static/dist/liff.js").read_text()
+    manifest_url = re.search(
+        r'"(https://[^"]+/xlt/manifest\.json)"',
+        bundle,
+    ).group(1)
+    uts_script_url = re.search(
+        r'"(https://[^"]+/uts/edge/[^"]+/uts\.js)"',
+        bundle,
+    ).group(1)
+    uts_endpoint = re.search(
+        r'endpoint: "(https://[^"]+)"',
+        bundle,
+    ).group(1)
+
+    policy = settings.CONTENT_SECURITY_POLICY
+    connect_sources = _directive(policy, "connect-src")
+    script_sources = _directive(policy, "script-src")
+    assert f"{urlsplit(manifest_url).scheme}://{urlsplit(manifest_url).netloc}" in (
+        connect_sources
+    )
+    assert f"{urlsplit(uts_endpoint).scheme}://{urlsplit(uts_endpoint).netloc}" in (
+        connect_sources
+    )
+    assert f"{urlsplit(uts_script_url).scheme}://{urlsplit(uts_script_url).netloc}" in (
+        script_sources
+    )
+
+
+def test_csp_intentionally_excludes_unused_liff_subwindow_capabilities():
+    source = (PROJECT_ROOT / "static/src/liff.ts").read_text()
+    used_liff_methods = set(re.findall(r"liffClient\.(\w+)\(", source))
+
+    assert used_liff_methods == {"init", "isLoggedIn", "login", "getIDToken"}
+    policy = settings.CONTENT_SECURITY_POLICY
+    assert "'unsafe-eval'" not in policy
+    assert "liff-subwindow.line.me" not in policy
+    assert _directive(policy, "form-action") == {"'self'"}

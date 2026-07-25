@@ -32,8 +32,8 @@ def validate_upload(*, file, allowed_types, max_bytes) -> None:
         raise _invalid()
     try:
         configured_types = set(allowed_types)
-    except Exception as error:
-        raise _invalid() from error
+    except Exception:
+        raise _invalid() from None
     if (
         not configured_types
         or not configured_types.issubset(TYPE_RULES)
@@ -61,8 +61,8 @@ def validate_upload(*, file, allowed_types, max_bytes) -> None:
         original_position = file.tell()
         file.seek(0)
         content = file.read(max_bytes + 1)
-    except Exception as error:
-        raise _invalid() from error
+    except Exception:
+        raise _invalid() from None
     finally:
         if original_position is not None:
             try:

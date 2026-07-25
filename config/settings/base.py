@@ -130,7 +130,8 @@ CONTENT_SECURITY_POLICY = (
     "object-src 'none'; "
     "form-action 'self'; "
     "script-src 'self' https://static.line-scdn.net; "
-    "connect-src 'self' https://api.line.me https://liff.line.me; "
+    "connect-src 'self' https://api.line.me https://liff.line.me "
+    "https://liffsdk.line-scdn.net https://uts-front.line-apps.com; "
     "frame-src https://access.line.me https://liff.line.me; "
     "img-src 'self' data: https://profile.line-scdn.net; "
     "style-src 'self' 'unsafe-inline'"
@@ -155,6 +156,7 @@ LOGGING = {
     },
     "formatters": {
         "standard": {
+            "()": "apps.core.logging.SafeExceptionFormatter",
             "format": "%(levelname)s %(name)s %(message)s",
         },
     },

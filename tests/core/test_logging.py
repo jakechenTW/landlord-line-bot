@@ -1,7 +1,11 @@
 import logging
+import sys
+from io import StringIO
 
+from django.conf import settings
 from django.http import HttpResponse
 from django.test import RequestFactory, override_settings
+from django.utils.module_loading import import_string
 
 from apps.core.logging import SensitiveValueFilter
 from apps.core.middleware import ContentSecurityPolicyMiddleware
@@ -85,6 +89,66 @@ def test_sensitive_filter_sanitizes_args_and_handles_cycles_and_shared_values():
     assert nested == {"safe": {"authorization": "[REDACTED]"}}
     assert cyclic["proof_url"] == "proof-secret"
     assert shared["access_token"] == "shared-secret"
+
+
+def test_configured_formatter_redacts_exception_chain_args_and_cached_text():
+    outer_secret = "https://private.example/proof?token=outer-secret"
+    cause_secret = "signed_url=https://private.example/cause-secret"
+    cached_secret = "cached access_token=cached-secret"
+    try:
+        try:
+            raise RuntimeError(cause_secret)
+        except RuntimeError as error:
+            raise ValueError(outer_secret) from error
+    except ValueError:
+        exc_info = sys.exc_info()
+
+    record = _record(
+        msg="failed: %s %s",
+        args=(exc_info[1], {"failure": exc_info[1]}),
+    )
+    record.exc_info = exc_info
+    record.exc_text = cached_secret
+    record.failure = exc_info[1]
+
+    formatter_config = settings.LOGGING["formatters"]["standard"]
+    formatter = import_string(
+        formatter_config.get("()", "logging.Formatter")
+    )(
+        fmt=formatter_config["format"]
+    )
+    handler = logging.StreamHandler(StringIO())
+    handler.setFormatter(formatter)
+    handler.addFilter(SensitiveValueFilter())
+    handler.handle(record)
+    output = handler.stream.getvalue()
+
+    assert outer_secret not in output
+    assert cause_secret not in output
+    assert cached_secret not in output
+    assert "[REDACTED]" in output
+    assert "ValueError" in output
+    assert "RuntimeError" in output
+    assert "Traceback (most recent call last)" in output
+
+
+def test_safe_formatter_does_not_echo_exception_literal_from_source_line():
+    try:
+        raise LookupError(
+            "signed_url=https://private.example/literal-source-secret"
+        )
+    except LookupError:
+        exc_info = sys.exc_info()
+
+    record = _record()
+    record.exc_info = exc_info
+    SensitiveValueFilter().filter(record)
+    output = import_string(
+        settings.LOGGING["formatters"]["standard"]["()"]
+    )().format(record)
+
+    assert "literal-source-secret" not in output
+    assert "LookupError: [REDACTED]" in output
 
 
 @override_settings(
