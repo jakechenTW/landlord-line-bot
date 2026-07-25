@@ -21,6 +21,7 @@ INSTALLED_APPS = [
     "apps.accounts.apps.AccountsConfig",
     "apps.audit.apps.AuditConfig",
     "apps.core.apps.CoreConfig",
+    "apps.documents.apps.DocumentsConfig",
     "apps.leases.apps.LeasesConfig",
 ]
 
@@ -78,6 +79,12 @@ LINE_LOGIN_CHANNEL_ID = os.environ.get("LINE_LOGIN_CHANNEL_ID", "")
 LINE_LIFF_ID = os.environ.get("LINE_LIFF_ID", "")
 LIFF_APP_URL = os.environ.get("LIFF_APP_URL", "")
 LOGIN_URL = "/app/login"
+
+PRIVATE_FILES_BUCKET = os.environ.get("PRIVATE_FILES_BUCKET")
+PRIVATE_FILES_ENDPOINT_URL = os.environ.get("PRIVATE_FILES_ENDPOINT_URL")
+PRIVATE_FILES_REGION = os.environ.get("PRIVATE_FILES_REGION")
+PRIVATE_FILES_ACCESS_KEY_ID = os.environ.get("PRIVATE_FILES_ACCESS_KEY_ID")
+PRIVATE_FILES_SECRET_ACCESS_KEY = os.environ.get("PRIVATE_FILES_SECRET_ACCESS_KEY")
 
 SESSION_COOKIE_SECURE = os.environ.get("SESSION_COOKIE_SECURE", "1") == "1"
 CSRF_COOKIE_SECURE = os.environ.get("CSRF_COOKIE_SECURE", "1") == "1"

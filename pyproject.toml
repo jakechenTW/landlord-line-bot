@@ -3,8 +3,10 @@ name = "landlord-line-bot"
 version = "0.1.0"
 requires-python = ">=3.13,<3.14"
 dependencies = [
+  "boto3>=1.35,<2",
   "Django>=5.2,<5.3",
   "dj-database-url>=2.2,<3",
+  "django-storages>=1.14,<2",
   "httpx>=0.28,<0.29",
   "psycopg[binary]>=3.2,<4",
 ]
@@ -13,6 +15,7 @@ dependencies = [
 dev = [
   "factory-boy>=3.3,<4",
   "mypy>=1.15,<2",
+  "moto[s3]>=5.1,<6",
   "pytest>=8.3,<9",
   "pytest-django>=4.10,<5",
   "respx>=0.22,<0.23",
