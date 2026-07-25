@@ -16,6 +16,12 @@ from apps.linebot.client import (
 from apps.notifications.models import NotificationDelivery
 from apps.notifications.services.outbox import claim_pending
 from apps.leases.models import Lease, LeaseMember
+from apps.maintenance.messages import build_maintenance_message
+from apps.maintenance.models import (
+    MaintenanceComment,
+    MaintenanceRequest,
+    MaintenanceStatusEvent,
+)
 from apps.rent.messages import build_lease_expiry_message, build_rent_message
 from apps.rent.models import PaymentReport, RentPeriod
 from apps.rent.services.reminders import _rent_offset
@@ -39,6 +45,49 @@ def _require_delivery_member(*, delivery, lease_id, roles, expiry_enabled=False)
         filters["expiry_reminders_enabled"] = True
     if not LeaseMember.objects.active().filter(**filters).exists():
         raise PermanentLineError("notification_target_ineligible")
+
+
+def _build_maintenance_delivery_message(*, delivery, payload):
+    request = MaintenanceRequest.objects.select_related(
+        "lease__property",
+        "created_by",
+    ).get(
+        pk=payload["request_id"],
+        lease_id=payload["lease_id"],
+    )
+    _require_delivery_member(
+        delivery=delivery,
+        lease_id=request.lease_id,
+        roles={LeaseMember.Role.LANDLORD, LeaseMember.Role.TENANT},
+    )
+    if request.lease.status != Lease.Status.ACTIVE:
+        raise PermanentLineError("notification_target_ineligible")
+
+    if delivery.event_type == "maintenance.created":
+        actor = request.created_by
+    elif delivery.event_type == "maintenance.comment.added":
+        comment = MaintenanceComment.objects.select_related("author").get(
+            pk=payload["comment_id"],
+            request_id=request.id,
+        )
+        actor = comment.author
+    else:
+        status_event = MaintenanceStatusEvent.objects.select_related("actor").get(
+            pk=payload["status_event_id"],
+            request_id=request.id,
+        )
+        if (
+            status_event.from_status != payload["from_status"]
+            or status_event.to_status != payload["to_status"]
+        ):
+            raise ValueError("Maintenance transition payload does not match.")
+        actor = status_event.actor
+
+    return build_maintenance_message(
+        request=request,
+        event_type=delivery.event_type,
+        actor=actor,
+    )
 
 
 def build_delivery_messages(delivery):
@@ -134,6 +183,16 @@ def build_delivery_messages(delivery):
                 lease=lease,
                 days_remaining=days_remaining,
             )
+        elif delivery.event_type in {
+            "maintenance.created",
+            "maintenance.comment.added",
+            "maintenance.status_changed",
+            "maintenance.reopened",
+        }:
+            message = _build_maintenance_delivery_message(
+                delivery=delivery,
+                payload=payload,
+            )
         else:
             raise ValueError("Unsupported event type.")
     except (
@@ -142,6 +201,9 @@ def build_delivery_messages(delivery):
         ValueError,
         ValidationError,
         Lease.DoesNotExist,
+        MaintenanceComment.DoesNotExist,
+        MaintenanceRequest.DoesNotExist,
+        MaintenanceStatusEvent.DoesNotExist,
         PaymentReport.DoesNotExist,
         RentPeriod.DoesNotExist,
     ) as error:
