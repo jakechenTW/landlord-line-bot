@@ -3,8 +3,7 @@ from datetime import date
 from django.utils import timezone
 
 from apps.leases.models import Lease, LeaseMember
-from apps.notifications.models import NotificationDelivery
-from apps.notifications.services.outbox import enqueue_notification
+from apps.notifications.services.outbox import enqueue_notification_result
 from apps.rent.models import RentPeriod
 
 
@@ -48,10 +47,7 @@ def plan_rent_reminders(*, on: date) -> int:
         )
         for membership in memberships:
             unique_key = f"rent:{period.id}:{membership.user_id}:{label}"
-            existed = NotificationDelivery.objects.filter(
-                unique_key=unique_key
-            ).exists()
-            enqueue_notification(
+            _delivery, was_created = enqueue_notification_result(
                 unique_key=unique_key,
                 recipient=membership.user,
                 event_type=event_type,
@@ -62,6 +58,6 @@ def plan_rent_reminders(*, on: date) -> int:
                 },
                 available_at=now,
             )
-            if not existed:
+            if was_created:
                 created += 1
     return created

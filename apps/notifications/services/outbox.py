@@ -29,6 +29,24 @@ def enqueue_notification(
     payload,
     available_at,
 ) -> NotificationDelivery:
+    delivery, _created = enqueue_notification_result(
+        unique_key=unique_key,
+        recipient=recipient,
+        event_type=event_type,
+        payload=payload,
+        available_at=available_at,
+    )
+    return delivery
+
+
+def enqueue_notification_result(
+    *,
+    unique_key,
+    recipient,
+    event_type,
+    payload,
+    available_at,
+) -> tuple[NotificationDelivery, bool]:
     if timezone.is_naive(available_at):
         raise ValueError("available_at must be an aware datetime")
 
@@ -49,7 +67,7 @@ def enqueue_notification(
         raise NotificationCollisionError(
             f"notification key {unique_key!r} belongs to a different event"
         )
-    return delivery
+    return delivery, _created
 
 
 @transaction.atomic

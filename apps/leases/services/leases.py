@@ -29,5 +29,14 @@ def create_lease(
     lease.property = property_
     lease.save()
     LeaseMember.objects.create(lease=lease, user=landlord, role=LeaseMember.Role.LANDLORD)
+    from apps.rent.models import RentSchedule
+    from apps.rent.services.periods import generate_periods
+
+    RentSchedule.objects.create(
+        lease=lease,
+        amount=monthly_rent,
+        due_day=due_day,
+    )
+    generate_periods(lease=lease, through=lease.ends_on)
     record_event(actor=landlord, action="lease.created", target=lease, after={"status": lease.status})
     return lease

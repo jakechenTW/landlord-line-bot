@@ -10,6 +10,7 @@ from apps.notifications.services.outbox import (
     NotificationCollisionError,
     claim_pending,
     enqueue_notification,
+    enqueue_notification_result,
 )
 
 
@@ -39,6 +40,30 @@ def test_same_unique_key_is_enqueued_once(user):
     assert first.id == second.id
     assert second.available_at == first_available_at
     assert NotificationDelivery.objects.count() == 1
+
+
+@pytest.mark.django_db
+def test_enqueue_result_reports_authoritative_created_flag(user):
+    available_at = timezone.now()
+
+    first, first_created = enqueue_notification_result(
+        unique_key="created-result",
+        recipient=user,
+        event_type="rent.due",
+        payload={"period_id": "1"},
+        available_at=available_at,
+    )
+    second, second_created = enqueue_notification_result(
+        unique_key="created-result",
+        recipient=user,
+        event_type="rent.due",
+        payload={"period_id": "1"},
+        available_at=available_at,
+    )
+
+    assert first.id == second.id
+    assert first_created is True
+    assert second_created is False
 
 
 @pytest.mark.django_db
@@ -352,6 +377,43 @@ def test_concurrent_enqueue_returns_one_delivery(django_user_model):
 
     assert ids[0] == ids[1]
     assert NotificationDelivery.objects.filter(unique_key="concurrent-enqueue").count() == 1
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.skipif(
+    connection.vendor != "postgresql",
+    reason="unique-key concurrency semantics require PostgreSQL",
+)
+def test_concurrent_enqueue_result_reports_exactly_one_created(django_user_model):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from django.db import close_old_connections
+
+    recipient = django_user_model.objects.create_user(
+        line_subject="concurrent-created-recipient"
+    )
+    available_at = timezone.now()
+
+    def enqueue_result():
+        close_old_connections()
+        try:
+            thread_recipient = django_user_model.objects.get(pk=recipient.pk)
+            delivery, created = enqueue_notification_result(
+                unique_key="concurrent-created",
+                recipient=thread_recipient,
+                event_type="rent.due",
+                payload={"period_id": "1"},
+                available_at=available_at,
+            )
+            return delivery.id, created
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(lambda _: enqueue_result(), range(2)))
+
+    assert results[0][0] == results[1][0]
+    assert sorted(created for _delivery_id, created in results) == [False, True]
 
 
 @pytest.mark.django_db(transaction=True)

@@ -1,6 +1,7 @@
 from datetime import date, timedelta
 
 import pytest
+from django.db import connection
 from django.utils import timezone
 
 from apps.leases.models import Lease, LeaseMember, Property
@@ -137,3 +138,29 @@ def test_daily_planner_uses_local_date_and_runs_both_planners(monkeypatch):
 
     assert plan_daily_reminders() == {"rent": 3, "lease_expiry": 2}
     assert calls == [("rent", local_day), ("expiry", local_day)]
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.skipif(
+    connection.vendor != "postgresql",
+    reason="planner count concurrency requires PostgreSQL",
+)
+def test_concurrent_rent_planners_count_exactly_one_created(reminder_setup):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from django.db import close_old_connections
+
+    _lease, period, _tenant, _member = reminder_setup
+
+    def plan():
+        close_old_connections()
+        try:
+            return plan_rent_reminders(on=period.due_on)
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(lambda _: plan(), range(2)))
+
+    assert sorted(results) == [0, 1]
+    assert NotificationDelivery.objects.count() == 1

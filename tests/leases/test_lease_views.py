@@ -9,6 +9,7 @@ from django.utils import timezone
 from apps.leases.models import Lease, LeaseMember
 from apps.leases.services.invitations import IssuedInvitation, issue_invitation
 from apps.leases.services.leases import create_lease
+from apps.rent.models import RentPeriod
 
 
 pytestmark = pytest.mark.django_db
@@ -45,6 +46,25 @@ def test_create_lease_form_delegates_to_create_lease_service(client, landlord):
     assert response.status_code == 302
     lease = Lease.objects.get(property__name="新建立物件")
     assert lease.members.get(user=landlord).role == LeaseMember.Role.LANDLORD
+    assert lease.rent_schedule.amount == 18_000
+    assert lease.rent_schedule.due_day == 5
+    assert RentPeriod.objects.filter(lease=lease).count() == 12
+    assert list(
+        RentPeriod.objects.filter(lease=lease).values_list("year", "month")
+    ) == [
+        (2026, 8),
+        (2026, 9),
+        (2026, 10),
+        (2026, 11),
+        (2026, 12),
+        (2027, 1),
+        (2027, 2),
+        (2027, 3),
+        (2027, 4),
+        (2027, 5),
+        (2027, 6),
+        (2027, 7),
+    ]
 
 
 def test_create_lease_view_calls_service_not_orm(client, landlord):

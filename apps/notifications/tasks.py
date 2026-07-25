@@ -15,9 +15,10 @@ from apps.linebot.client import (
 )
 from apps.notifications.models import NotificationDelivery
 from apps.notifications.services.outbox import claim_pending
-from apps.leases.models import Lease
+from apps.leases.models import Lease, LeaseMember
 from apps.rent.messages import build_lease_expiry_message, build_rent_message
 from apps.rent.models import PaymentReport, RentPeriod
+from apps.rent.services.reminders import _rent_offset
 
 MAX_DELIVERY_ATTEMPTS = 5
 # The fifth failed send is terminal, so only the first four failures schedule delays.
@@ -25,6 +26,21 @@ RETRY_DELAYS = tuple(
     timedelta(minutes=minutes) for minutes in (1, 5, 30, 120)
 )
 LINE_RETRY_WINDOW = timedelta(hours=24)
+
+
+def _require_delivery_member(*, delivery, lease_id, roles, expiry_enabled=False):
+    filters = {
+        "lease_id": lease_id,
+        "user_id": delivery.recipient_id,
+        "role__in": roles,
+        "user__is_active": True,
+    }
+    if expiry_enabled:
+        filters["expiry_reminders_enabled"] = True
+    if not LeaseMember.objects.active().filter(**filters).exists():
+        raise PermanentLineError("notification_target_ineligible")
+
+
 def build_delivery_messages(delivery):
     try:
         payload = delivery.payload
@@ -35,6 +51,22 @@ def build_delivery_messages(delivery):
                 pk=payload["period_id"],
                 lease_id=payload["lease_id"],
             )
+            _require_delivery_member(
+                delivery=delivery,
+                lease_id=period.lease_id,
+                roles={LeaseMember.Role.TENANT},
+            )
+            current_offset = _rent_offset(
+                due_on=period.due_on,
+                on=timezone.localdate(),
+            )
+            if (
+                period.lease.status != Lease.Status.ACTIVE
+                or period.status != RentPeriod.Status.WAITING
+                or period.reminders_paused
+                or current_offset != (payload["offset"], delivery.event_type)
+            ):
+                raise PermanentLineError("notification_target_ineligible")
             message = build_rent_message(
                 event_type=delivery.event_type,
                 period=period,
@@ -51,6 +83,16 @@ def build_delivery_messages(delivery):
                 period_id=payload["period_id"],
                 period__lease_id=payload["lease_id"],
             )
+            required_role = (
+                LeaseMember.Role.LANDLORD
+                if delivery.event_type == "payment.reported"
+                else LeaseMember.Role.TENANT
+            )
+            _require_delivery_member(
+                delivery=delivery,
+                lease_id=report.period.lease_id,
+                roles={required_role},
+            )
             message = build_rent_message(
                 event_type=delivery.event_type,
                 report=report,
@@ -62,6 +104,11 @@ def build_delivery_messages(delivery):
                 pk=payload["period_id"],
                 lease_id=payload["lease_id"],
             )
+            _require_delivery_member(
+                delivery=delivery,
+                lease_id=period.lease_id,
+                roles={LeaseMember.Role.TENANT},
+            )
             message = build_rent_message(
                 event_type=delivery.event_type,
                 period=period,
@@ -70,9 +117,22 @@ def build_delivery_messages(delivery):
             lease = Lease.objects.select_related("property").get(
                 pk=payload["lease_id"]
             )
+            days_remaining = int(payload["days_remaining"])
+            _require_delivery_member(
+                delivery=delivery,
+                lease_id=lease.id,
+                roles={LeaseMember.Role.LANDLORD, LeaseMember.Role.TENANT},
+                expiry_enabled=True,
+            )
+            if (
+                lease.status != Lease.Status.ACTIVE
+                or days_remaining not in {90, 60, 30, 7}
+                or (lease.ends_on - timezone.localdate()).days != days_remaining
+            ):
+                raise PermanentLineError("notification_target_ineligible")
             message = build_lease_expiry_message(
                 lease=lease,
-                days_remaining=int(payload["days_remaining"]),
+                days_remaining=days_remaining,
             )
         else:
             raise ValueError("Unsupported event type.")

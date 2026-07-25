@@ -113,8 +113,11 @@ def test_lease_expiry_message_has_property_days_and_https_action(message_setup):
 
 
 @pytest.mark.django_db
-def test_delivery_dispatches_by_constrained_period_lookup(message_setup):
+def test_delivery_dispatches_by_constrained_period_lookup(message_setup, monkeypatch):
     lease, period, _landlord, tenant = message_setup
+    monkeypatch.setattr(
+        "apps.notifications.tasks.timezone.localdate", lambda: period.due_on
+    )
     delivery = NotificationDelivery(
         recipient=tenant,
         event_type="rent.due",
@@ -159,7 +162,7 @@ def test_delivery_rejects_missing_or_cross_lease_targets(message_setup):
 
 
 @pytest.mark.django_db
-def test_delivery_dispatches_payment_and_expiry_events(message_setup):
+def test_delivery_dispatches_payment_and_expiry_events(message_setup, monkeypatch):
     lease, period, _landlord, tenant = message_setup
     report = report_payment(period=period, actor=tenant, note="private-note")
     payment = NotificationDelivery(
@@ -176,9 +179,177 @@ def test_delivery_dispatches_payment_and_expiry_events(message_setup):
         event_type="lease.expiring",
         payload={"lease_id": str(lease.id), "days_remaining": 7},
     )
+    monkeypatch.setattr(
+        "apps.notifications.tasks.timezone.localdate",
+        lambda: lease.ends_on.replace(day=24),
+    )
 
     [payment_message] = build_delivery_messages(payment)
     [expiry_message] = build_delivery_messages(expiry)
 
     _assert_safe_flex(payment_message, lease=lease)
     _assert_safe_flex(expiry_message, lease=lease)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("family", "recipient_role"),
+    [
+        ("rent", LeaseMember.Role.TENANT),
+        ("reported", LeaseMember.Role.LANDLORD),
+        ("confirmed", LeaseMember.Role.TENANT),
+        ("offline", LeaseMember.Role.TENANT),
+        ("expiry", LeaseMember.Role.LANDLORD),
+    ],
+)
+def test_delivery_rejects_member_removed_after_enqueue(
+    message_setup, monkeypatch, family, recipient_role
+):
+    lease, period, landlord, tenant = message_setup
+    report = report_payment(period=period, actor=tenant, note="paid")
+    recipient = landlord if recipient_role == LeaseMember.Role.LANDLORD else tenant
+    membership = LeaseMember.objects.get(
+        lease=lease,
+        user=recipient,
+        role=recipient_role,
+    )
+    if family == "rent":
+        period.status = RentPeriod.Status.WAITING
+        period.save(update_fields=["status"])
+        event_type = "rent.due"
+        payload = {
+            "lease_id": str(lease.id),
+            "period_id": str(period.id),
+            "offset": "due",
+        }
+        monkeypatch.setattr(
+            "apps.notifications.tasks.timezone.localdate", lambda: period.due_on
+        )
+    elif family == "reported":
+        event_type = "payment.reported"
+        payload = {
+            "lease_id": str(lease.id),
+            "period_id": str(period.id),
+            "report_id": str(report.id),
+        }
+    elif family == "confirmed":
+        event_type = "payment.confirmed"
+        payload = {
+            "lease_id": str(lease.id),
+            "period_id": str(period.id),
+            "report_id": str(report.id),
+        }
+    elif family == "offline":
+        event_type = "payment.offline_recorded"
+        payload = {"lease_id": str(lease.id), "period_id": str(period.id)}
+    else:
+        event_type = "lease.expiring"
+        payload = {"lease_id": str(lease.id), "days_remaining": 30}
+        monkeypatch.setattr(
+            "apps.notifications.tasks.timezone.localdate",
+            lambda: lease.ends_on.replace(month=12, day=1),
+        )
+    membership.removed_at = report.created_at
+    membership.save(update_fields=["removed_at"])
+    delivery = NotificationDelivery(
+        recipient=recipient,
+        event_type=event_type,
+        payload=payload,
+    )
+
+    with pytest.raises(PermanentLineError, match="notification_target_ineligible"):
+        build_delivery_messages(delivery)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("stale_state", ["paid", "paused", "ended", "due_changed", "rollover"])
+def test_rent_delivery_revalidates_current_period_state(
+    message_setup, monkeypatch, stale_state
+):
+    lease, period, _landlord, tenant = message_setup
+    planned_on = period.due_on
+    monkeypatch.setattr(
+        "apps.notifications.tasks.timezone.localdate", lambda: planned_on
+    )
+    payload = {
+        "lease_id": str(lease.id),
+        "period_id": str(period.id),
+        "offset": "due",
+    }
+    if stale_state == "paid":
+        period.status = RentPeriod.Status.PAID
+        period.save(update_fields=["status"])
+    elif stale_state == "paused":
+        period.reminders_paused = True
+        period.save(update_fields=["reminders_paused"])
+    elif stale_state == "ended":
+        lease.status = Lease.Status.ENDED
+        lease.save(update_fields=["status"])
+    elif stale_state == "due_changed":
+        period.due_on = period.due_on.replace(day=6)
+        period.save(update_fields=["due_on"])
+    else:
+        monkeypatch.setattr(
+            "apps.notifications.tasks.timezone.localdate",
+            lambda: planned_on.replace(day=6),
+        )
+
+    delivery = NotificationDelivery(
+        recipient=tenant,
+        event_type="rent.due",
+        payload=payload,
+    )
+
+    with pytest.raises(PermanentLineError, match="notification_target_ineligible"):
+        build_delivery_messages(delivery)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("stale_state", ["optout", "ended", "rollover"])
+def test_expiry_delivery_revalidates_current_eligibility(
+    message_setup, monkeypatch, stale_state
+):
+    lease, _period, landlord, _tenant = message_setup
+    planned_on = lease.ends_on.replace(month=12, day=1)
+    monkeypatch.setattr(
+        "apps.notifications.tasks.timezone.localdate", lambda: planned_on
+    )
+    membership = LeaseMember.objects.get(lease=lease, user=landlord)
+    if stale_state == "optout":
+        membership.expiry_reminders_enabled = False
+        membership.save(update_fields=["expiry_reminders_enabled"])
+    elif stale_state == "ended":
+        lease.status = Lease.Status.ENDED
+        lease.save(update_fields=["status"])
+    else:
+        monkeypatch.setattr(
+            "apps.notifications.tasks.timezone.localdate",
+            lambda: planned_on.replace(day=2),
+        )
+    delivery = NotificationDelivery(
+        recipient=landlord,
+        event_type="lease.expiring",
+        payload={"lease_id": str(lease.id), "days_remaining": 30},
+    )
+
+    with pytest.raises(PermanentLineError, match="notification_target_ineligible"):
+        build_delivery_messages(delivery)
+
+
+@pytest.mark.django_db
+def test_payment_event_remains_valid_on_ended_lease(message_setup):
+    lease, period, landlord, tenant = message_setup
+    report = report_payment(period=period, actor=tenant, note="paid")
+    lease.status = Lease.Status.ENDED
+    lease.save(update_fields=["status"])
+    delivery = NotificationDelivery(
+        recipient=landlord,
+        event_type="payment.reported",
+        payload={
+            "lease_id": str(lease.id),
+            "period_id": str(period.id),
+            "report_id": str(report.id),
+        },
+    )
+
+    assert build_delivery_messages(delivery)[0]["type"] == "flex"

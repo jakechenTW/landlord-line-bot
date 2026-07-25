@@ -85,7 +85,7 @@ def delivery(recipient, settings, delivery_context):
     item = enqueue_notification(
         unique_key="payment:report-1:reported:recipient",
         recipient=recipient,
-        event_type="payment.reported",
+        event_type="payment.confirmed",
         payload=delivery_context,
         available_at=timezone.now() - timedelta(minutes=1),
     )
@@ -108,6 +108,12 @@ def test_payment_events_map_to_safe_traditional_chinese_text(
     delivery, event_type, expected
 ):
     delivery.event_type = event_type
+    if event_type == "payment.reported":
+        report = PaymentReport.objects.get(pk=delivery.payload["report_id"])
+        delivery.recipient = LeaseMember.objects.get(
+            lease=report.period.lease,
+            role=LeaseMember.Role.LANDLORD,
+        ).user
 
     [message] = build_delivery_messages(delivery)
 
@@ -453,14 +459,14 @@ def test_batch_counts_configuration_error_and_continues(
     first = enqueue_notification(
         unique_key="configuration-error-first",
         recipient=recipient,
-        event_type="payment.reported",
+        event_type="payment.confirmed",
         payload=delivery_context,
         available_at=now - timedelta(minutes=2),
     )
     second = enqueue_notification(
         unique_key="configuration-error-second",
         recipient=recipient,
-        event_type="payment.confirmed",
+        event_type="payment.returned",
         payload=delivery_context,
         available_at=now - timedelta(minutes=1),
     )
@@ -557,6 +563,29 @@ def test_terminal_delivery_is_idempotent(delivery, monkeypatch):
 
 
 @pytest.mark.django_db
+def test_removed_recipient_is_failed_without_calling_line(delivery, monkeypatch):
+    report = PaymentReport.objects.get(pk=delivery.payload["report_id"])
+    membership = LeaseMember.objects.get(
+        lease=report.period.lease,
+        user=delivery.recipient,
+        role=LeaseMember.Role.TENANT,
+    )
+    membership.removed_at = timezone.now()
+    membership.save(update_fields=["removed_at"])
+    monkeypatch.setattr(
+        "apps.notifications.tasks.push_message",
+        lambda **_kwargs: pytest.fail("ineligible recipient must not be sent"),
+    )
+
+    assert deliver_notification(delivery.id) == "permanent_line_error"
+
+    delivery.refresh_from_db()
+    assert delivery.status == NotificationDelivery.Status.FAILED
+    assert delivery.last_error == "permanent_line_error"
+    assert delivery.attempts == 1
+
+
+@pytest.mark.django_db
 def test_old_worker_cannot_overwrite_newer_claim(delivery, monkeypatch):
     newer_claim = delivery.claimed_at + timedelta(seconds=1)
 
@@ -601,14 +630,14 @@ def test_batch_claims_via_outbox_and_continues_after_unexpected_error(
     first = enqueue_notification(
         unique_key="batch-first",
         recipient=recipient,
-        event_type="payment.reported",
+        event_type="payment.confirmed",
         payload=delivery_context,
         available_at=now - timedelta(minutes=2),
     )
     second = enqueue_notification(
         unique_key="batch-second",
         recipient=recipient,
-        event_type="payment.confirmed",
+        event_type="payment.returned",
         payload=delivery_context,
         available_at=now - timedelta(minutes=1),
     )
