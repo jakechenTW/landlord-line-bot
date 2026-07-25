@@ -1,12 +1,14 @@
 from django.urls import include, path
 
 from apps.core.views import healthz
+from apps.leases import urls as lease_urls
 from apps.leases.views import dashboard, leases
 
 urlpatterns = [
     path("healthz", healthz),
     path("api/auth/", include("apps.accounts.urls")),
     path("api/leases/", include("apps.leases.urls")),
+    path("app/leases/", include(lease_urls.app_urlpatterns)),
     path("app", dashboard.dashboard, name="app-dashboard"),
     path("app/login", dashboard.liff_login, name="app-liff-login"),
     path("app/leases/new", leases.create, name="app-lease-create"),
