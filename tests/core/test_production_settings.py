@@ -157,6 +157,29 @@ def test_production_settings_reject_malformed_service_ports_safely():
     assert "Port could not be cast" not in result.stderr
 
 
+def test_production_settings_accept_blank_object_storage_endpoint():
+    environment = production_environment()
+    environment["PRIVATE_FILES_ENDPOINT_URL"] = " \t "
+
+    result = run_production_import(environment)
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_production_settings_reject_malformed_object_storage_endpoint():
+    environment = production_environment()
+    environment["PRIVATE_FILES_ENDPOINT_URL"] = (
+        "https://access:secret@objects.invalid/private#token"
+    )
+
+    result = run_production_import(environment)
+
+    assert result.returncode != 0
+    assert "PRIVATE_FILES_ENDPOINT_URL" in result.stderr
+    assert "access:secret" not in result.stderr
+    assert "token" not in result.stderr
+
+
 def test_production_settings_reject_common_placeholder_values():
     environment = production_environment()
     environment["DJANGO_ALLOWED_HOSTS"] = "rent.example.com"

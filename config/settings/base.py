@@ -94,7 +94,13 @@ LINE_CHANNEL_ACCESS_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "")
 LOGIN_URL = "/app/login"
 
 PRIVATE_FILES_BUCKET = os.environ.get("PRIVATE_FILES_BUCKET")
-PRIVATE_FILES_ENDPOINT_URL = os.environ.get("PRIVATE_FILES_ENDPOINT_URL")
+private_files_endpoint_url = os.environ.get("PRIVATE_FILES_ENDPOINT_URL")
+PRIVATE_FILES_ENDPOINT_URL = (
+    None
+    if private_files_endpoint_url is None
+    or not private_files_endpoint_url.strip()
+    else private_files_endpoint_url
+)
 PRIVATE_FILES_REGION = os.environ.get("PRIVATE_FILES_REGION")
 PRIVATE_FILES_ACCESS_KEY_ID = os.environ.get("PRIVATE_FILES_ACCESS_KEY_ID")
 PRIVATE_FILES_SECRET_ACCESS_KEY = os.environ.get("PRIVATE_FILES_SECRET_ACCESS_KEY")

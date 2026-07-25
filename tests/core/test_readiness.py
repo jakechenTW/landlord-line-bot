@@ -55,7 +55,10 @@ def test_check_redis_closes_client_after_ping_failure(monkeypatch):
     client.close.assert_called_once_with()
 
 
-def test_check_object_storage_only_heads_configured_bucket(monkeypatch, settings):
+def test_check_object_storage_only_heads_configured_bucket_and_closes(
+    monkeypatch,
+    settings,
+):
     settings.PRIVATE_FILES_BUCKET = "private-bucket-secret"
     client = Mock()
     monkeypatch.setattr(readiness, "s3_client", Mock(return_value=client))
@@ -67,8 +70,70 @@ def test_check_object_storage_only_heads_configured_bucket(monkeypatch, settings
             "head_bucket",
             (),
             {"Bucket": settings.PRIVATE_FILES_BUCKET},
-        )
+        ),
+        ("close", (), {}),
     ]
+
+
+def test_check_object_storage_closes_after_head_failure(monkeypatch, settings):
+    settings.PRIVATE_FILES_BUCKET = "private-bucket-secret"
+    head_error = TimeoutError("object storage unavailable")
+    client = Mock()
+    client.head_bucket.side_effect = head_error
+    monkeypatch.setattr(readiness, "s3_client", Mock(return_value=client))
+
+    with pytest.raises(TimeoutError) as caught:
+        readiness.check_object_storage()
+
+    assert caught.value is head_error
+    assert client.method_calls == [
+        (
+            "head_bucket",
+            (),
+            {"Bucket": settings.PRIVATE_FILES_BUCKET},
+        ),
+        ("close", (), {}),
+    ]
+
+
+def test_check_object_storage_preserves_head_failure_when_close_fails(
+    monkeypatch,
+    settings,
+):
+    settings.PRIVATE_FILES_BUCKET = "private-bucket-secret"
+    head_error = TimeoutError("object storage unavailable")
+    client = Mock()
+    client.head_bucket.side_effect = head_error
+    client.close.side_effect = RuntimeError(
+        "https://access:secret@objects.invalid"
+    )
+    monkeypatch.setattr(readiness, "s3_client", Mock(return_value=client))
+
+    with pytest.raises(TimeoutError) as caught:
+        readiness.check_object_storage()
+
+    assert caught.value is head_error
+    client.close.assert_called_once_with()
+
+
+def test_check_object_storage_reports_close_failure_after_success(
+    monkeypatch,
+    settings,
+):
+    settings.PRIVATE_FILES_BUCKET = "private-bucket-secret"
+    close_error = RuntimeError("object storage close failed")
+    client = Mock()
+    client.close.side_effect = close_error
+    monkeypatch.setattr(readiness, "s3_client", Mock(return_value=client))
+
+    with pytest.raises(RuntimeError) as caught:
+        readiness.check_object_storage()
+
+    assert caught.value is close_error
+    client.head_bucket.assert_called_once_with(
+        Bucket=settings.PRIVATE_FILES_BUCKET
+    )
+    client.close.assert_called_once_with()
 
 
 def test_s3_client_has_bounded_timeouts_and_retries(monkeypatch, settings):
@@ -87,6 +152,59 @@ def test_s3_client_has_bounded_timeouts_and_retries(monkeypatch, settings):
     assert config.connect_timeout == 2
     assert config.read_timeout == 3
     assert config.retries == {"max_attempts": 2, "mode": "standard"}
+
+
+@pytest.mark.parametrize("endpoint_url", ["", "   \t "])
+def test_s3_client_normalizes_blank_endpoint_to_aws_default(
+    endpoint_url,
+    monkeypatch,
+    settings,
+):
+    settings.PRIVATE_FILES_BUCKET = "private-files"
+    settings.PRIVATE_FILES_ENDPOINT_URL = endpoint_url
+    settings.PRIVATE_FILES_REGION = "ap-northeast-1"
+    settings.PRIVATE_FILES_ACCESS_KEY_ID = "access-key"
+    settings.PRIVATE_FILES_SECRET_ACCESS_KEY = "secret-key"
+    client = Mock()
+    boto_client = Mock(return_value=client)
+    monkeypatch.setattr(storage.boto3, "client", boto_client)
+
+    assert storage.s3_client() is client
+
+    boto_client.assert_called_once()
+    assert boto_client.call_args.args == ("s3",)
+    kwargs = boto_client.call_args.kwargs
+    assert set(kwargs) == {
+        "endpoint_url",
+        "region_name",
+        "aws_access_key_id",
+        "aws_secret_access_key",
+        "config",
+    }
+    assert kwargs["endpoint_url"] is None
+    assert kwargs["region_name"] == settings.PRIVATE_FILES_REGION
+    assert kwargs["aws_access_key_id"] == (
+        settings.PRIVATE_FILES_ACCESS_KEY_ID
+    )
+    assert kwargs["aws_secret_access_key"] == (
+        settings.PRIVATE_FILES_SECRET_ACCESS_KEY
+    )
+
+
+def test_s3_client_constructs_real_aws_client_from_blank_endpoint(settings):
+    settings.PRIVATE_FILES_BUCKET = "private-files"
+    settings.PRIVATE_FILES_ENDPOINT_URL = " \t "
+    settings.PRIVATE_FILES_REGION = "ap-northeast-1"
+    settings.PRIVATE_FILES_ACCESS_KEY_ID = "access-key"
+    settings.PRIVATE_FILES_SECRET_ACCESS_KEY = "secret-key"
+
+    client = storage.s3_client()
+    try:
+        assert client.meta.endpoint_url == (
+            "https://s3.ap-northeast-1.amazonaws.com"
+        )
+    finally:
+        client.close()
 
 
 def test_readiness_success_output_is_exact(monkeypatch):

@@ -1,3 +1,5 @@
+import sys
+
 import redis
 from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
@@ -27,7 +29,16 @@ def check_redis():
 
 
 def check_object_storage():
-    s3_client().head_bucket(Bucket=settings.PRIVATE_FILES_BUCKET)
+    client = s3_client()
+    try:
+        client.head_bucket(Bucket=settings.PRIVATE_FILES_BUCKET)
+    finally:
+        active_error = sys.exception()
+        try:
+            client.close()
+        except Exception:
+            if active_error is None:
+                raise
 
 
 class Command(BaseCommand):

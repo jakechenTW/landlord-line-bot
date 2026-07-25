@@ -28,9 +28,13 @@ def s3_client():
         names = ", ".join(missing_settings)
         raise ImproperlyConfigured(f"Missing private object storage settings: {names}")
 
+    endpoint_url = settings.PRIVATE_FILES_ENDPOINT_URL
+    if isinstance(endpoint_url, str) and not endpoint_url.strip():
+        endpoint_url = None
+
     return boto3.client(
         "s3",
-        endpoint_url=settings.PRIVATE_FILES_ENDPOINT_URL,
+        endpoint_url=endpoint_url,
         region_name=settings.PRIVATE_FILES_REGION,
         aws_access_key_id=settings.PRIVATE_FILES_ACCESS_KEY_ID,
         aws_secret_access_key=settings.PRIVATE_FILES_SECRET_ACCESS_KEY,
