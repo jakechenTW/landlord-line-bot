@@ -444,3 +444,66 @@ git diff --check
 The six skips remain PostgreSQL-only concurrency coverage under local SQLite
 settings. No schema, dependency, or lockfile changes were required for this
 fix.
+
+## Fifth formal re-review fix
+
+The fifth controller review found that the sanitized cooldown publication
+error was raised `from scheduling_error`. Although its public message was
+fixed, Python retained the raw broker exception in `__cause__`, and Celery
+traceback reporting could expose that detail.
+
+The task now records publication failure without logging or retaining the raw
+exception, exits both the broker and cooldown `except` scopes, and raises:
+
+```python
+raise TemporaryLineError("cooldown_schedule_failed") from None
+```
+
+The resulting task error has the fixed message, `__cause__ is None`,
+`__context__ is None`, and suppressed chaining. Formatted exception output
+contains no injected broker text. Successful cooldown scheduling and the
+existing generic autoretry classification are unchanged.
+
+Fifth-review RED/GREEN evidence:
+
+```text
+FAILED test_cooldown_scheduling_failure_is_a_generic_temporary_error
+# TemporaryLineError.__cause__ was RuntimeError("broker secret").
+
+uv run pytest \
+  tests/accounts/test_rich_menu_assignment.py::\
+  test_cooldown_scheduling_failure_is_a_generic_temporary_error -q
+1 passed in 0.25s
+
+uv run pytest tests/accounts/test_rich_menu_assignment.py tests/linebot -q
+106 passed, 2 skipped in 1.74s
+
+uv run ruff check apps/accounts/tasks.py \
+  tests/accounts/test_rich_menu_assignment.py
+All checks passed!
+```
+
+Fifth-review final verification:
+
+```text
+uv run pytest -q
+440 passed, 6 skipped in 6.18s
+
+uv run ruff check .
+All checks passed!
+
+DJANGO_SETTINGS_MODULE=config.settings.test uv run python manage.py check
+System check identified no issues (0 silenced).
+
+DJANGO_SETTINGS_MODULE=config.settings.test uv run python manage.py \
+  makemigrations --check --dry-run
+No changes detected
+
+uv lock --check
+Resolved 75 packages in 1ms
+
+git diff --check
+(exit 0, no output)
+```
+
+No schema, dependency, or lockfile changes were required.

@@ -30,12 +30,17 @@ def sync_rich_menu_for_user(user_id):
     try:
         return assign_rich_menu(user=user)
     except RichMenuCooldownError as error:
-        countdown = _cooldown_countdown(error.retry_after)
-        try:
-            sync_rich_menu_for_user.apply_async(
-                args=[user_id],
-                countdown=countdown,
-            )
-        except Exception as scheduling_error:
-            raise TemporaryLineError("cooldown_schedule_failed") from scheduling_error
-        return f"cooldown_scheduled:{countdown}"
+        retry_after = error.retry_after
+
+    countdown = _cooldown_countdown(retry_after)
+    scheduling_failed = False
+    try:
+        sync_rich_menu_for_user.apply_async(
+            args=[user_id],
+            countdown=countdown,
+        )
+    except Exception:
+        scheduling_failed = True
+    if scheduling_failed:
+        raise TemporaryLineError("cooldown_schedule_failed") from None
+    return f"cooldown_scheduled:{countdown}"

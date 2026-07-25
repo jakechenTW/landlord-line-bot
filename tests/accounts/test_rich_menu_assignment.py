@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
 from threading import Event, Lock
+import traceback
 from uuid import uuid4
 
 import pytest
@@ -236,6 +237,10 @@ def test_cooldown_scheduling_failure_is_a_generic_temporary_error(
 
     assert str(raised.value) == "cooldown_schedule_failed"
     assert "broker secret" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    assert raised.value.__suppress_context__ is True
+    assert "broker secret" not in "".join(traceback.format_exception(raised.value))
 
 
 @pytest.mark.django_db
