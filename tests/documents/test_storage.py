@@ -8,7 +8,7 @@ import pytest
 from moto import mock_aws
 
 from apps.documents import storage
-from apps.documents.storage import create_download_url, store_private_file
+from apps.documents.storage import create_download_url, delete_private_file, store_private_file
 
 
 @pytest.fixture
@@ -108,3 +108,13 @@ def test_download_url_uses_default_expiry_and_private_object_parameters(private_
         Params={"Bucket": settings.PRIVATE_FILES_BUCKET, "Key": key},
         ExpiresIn=300,
     )
+
+
+def test_delete_private_file_removes_object(private_storage, settings):
+    key = "leases/lease-1/source.pdf"
+    private_storage.put_object(Bucket=settings.PRIVATE_FILES_BUCKET, Key=key, Body=b"%PDF-test")
+
+    delete_private_file(key=key)
+
+    with pytest.raises(private_storage.exceptions.NoSuchKey):
+        private_storage.get_object(Bucket=settings.PRIVATE_FILES_BUCKET, Key=key)

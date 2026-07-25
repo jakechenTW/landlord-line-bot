@@ -55,6 +55,13 @@ def store_private_file(*, key: str, content: BinaryIO, content_type: str) -> Sto
     )
 
 
+def delete_private_file(*, key: str) -> None:
+    s3_client().delete_object(
+        Bucket=settings.PRIVATE_FILES_BUCKET,
+        Key=key,
+    )
+
+
 def create_download_url(*, key: str, expires_in: int = 300) -> str:
     return s3_client().generate_presigned_url(
         "get_object",

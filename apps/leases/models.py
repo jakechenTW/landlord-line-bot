@@ -101,6 +101,49 @@ class LeaseMember(models.Model):
         ]
 
 
+class LeaseDocument(models.Model):
+    class Kind(models.TextChoices):
+        UNSIGNED = "unsigned", "Unsigned"
+        SIGNED = "signed", "Signed"
+
+    class Source(models.TextChoices):
+        UPLOAD = "upload", "Upload"
+        GENERATED = "generated", "Generated"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    lease = models.ForeignKey(Lease, on_delete=models.CASCADE, related_name="documents")
+    version = models.PositiveIntegerField()
+    kind = models.CharField(max_length=16, choices=Kind.choices)
+    source = models.CharField(max_length=16, choices=Source.choices)
+    storage_key = models.CharField(max_length=500, unique=True)
+    original_name = models.CharField(max_length=255, blank=True)
+    content_type = models.CharField(max_length=100)
+    size = models.PositiveIntegerField()
+    sha256 = models.CharField(max_length=64)
+    template_version = models.CharField(max_length=100, blank=True)
+    is_effective = models.BooleanField(default=False)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="created_lease_documents",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    disabled_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=("lease", "version"),
+                name="unique_lease_document_version",
+            ),
+            models.UniqueConstraint(
+                fields=("lease",),
+                condition=models.Q(is_effective=True),
+                name="unique_effective_lease_document",
+            ),
+        ]
+
+
 class Invitation(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     lease = models.ForeignKey(Lease, on_delete=models.CASCADE, related_name="invitations")
