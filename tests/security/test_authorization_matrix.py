@@ -113,17 +113,6 @@ def test_every_declared_action_has_a_unique_executable_matrix_case():
     assert len(method_pairs) == len(set(method_pairs))
 
 
-def test_every_successful_mutation_case_has_an_outcome_assertion():
-    for case in ACTION_CASES:
-        authenticated_success = any(
-            status in {200, 201, 204, 302}
-            for role, status in case.expected.items()
-            if role != "anonymous"
-        )
-        if authenticated_success:
-            assert case.assert_outcome is not None, case.name
-
-
 @pytest.fixture
 def authorization_world(django_user_model):
     users = {
@@ -470,10 +459,6 @@ class ActionCase:
     def action(self):
         return ACTION_CASE_ACTIONS[self.name][1]
 
-    @property
-    def assert_outcome(self):
-        return self.name
-
 
 ACTION_CASE_ACTIONS = {
     "lease-create": ("app/leases/new", "create"),
@@ -795,7 +780,7 @@ def _action_request(client, world, action):
 
 
 def _assert_successful_action_outcome(*, case, role, response, world):
-    action = case.assert_outcome
+    action = case.name
     actor = world["users"][role]
     lease = world["lease"]
 
