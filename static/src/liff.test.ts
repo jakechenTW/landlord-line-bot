@@ -107,4 +107,17 @@ describe("LIFF invitation bootstrap", () => {
 
     expect(sessionStorage.getItem(INVITATION_STORAGE_KEY)).toBe("CaseSensitive-Token");
   });
+
+  it.each([403, 500])(
+    "persists a direct fragment credential for retry after logged-in acceptance status %i",
+    async (status) => {
+      const fetcher = vi.fn().mockResolvedValueOnce(response(200)).mockResolvedValueOnce(response(status));
+
+      await expect(bootstrap({ liffClient: liffClient(true), fetcher, navigate: vi.fn() })).rejects.toThrow(
+        "Invitation acceptance is temporarily unavailable.",
+      );
+
+      expect(sessionStorage.getItem(INVITATION_STORAGE_KEY)).toBe("CaseSensitive-Token");
+    },
+  );
 });

@@ -38,7 +38,7 @@
 ### Delivered fixes
 
 - Invitation links now put the case-sensitive bearer credential only in the URL fragment. The server strips any configured query string or fragment from the LIFF base URL before appending `#invite=...`.
-- The LIFF client captures that fragment before LIFF initialization, immediately removes it from browser history, and sends LIFF a redirect URI with neither query nor fragment. It uses `sessionStorage` only while an external LIFF login redirect is necessary, then POSTs the original credential to `/api/leases/invitations/accept` after the session-authentication POST. Successful and terminal (non-429 4xx) acceptance clears storage.
+- The LIFF client captures that fragment before LIFF initialization, immediately persists it in dedicated `sessionStorage`, removes it from browser history, and sends LIFF a redirect URI with neither query nor fragment. It POSTs the original credential to `/api/leases/invitations/accept` after the session-authentication POST. Only successful acceptance or the endpoint's explicit unavailable response (`410`) clears storage.
 - Immediate invitation responses send `Cache-Control: no-store`.
 - Lease details mark unused, unrevoked invitations as expired when their aware expiry is no later than `timezone.now()`.
 - The lease creation view now permits only `GET` and `POST`.
@@ -59,6 +59,13 @@
 - `npm test`: `1 passed` test file, `4 passed` tests.
 - `npm run typecheck`: passed.
 - `npm run build`: passed; bundled LIFF asset is 187.8 kB.
+
+## Direct-fragment retry fix evidence
+
+- The fragment capture path now persists the exact case-sensitive credential in dedicated `sessionStorage` before it scrubs browser history and before any asynchronous LIFF or authentication work, including when LIFF is already logged in.
+- RED: `npm test` produced 2 expected failures: direct fragment credentials were absent from storage after logged-in invitation acceptance returned 403 and 500.
+- GREEN: `npm test` passed 7 tests. The new parameterized cases prove exact credential retention for direct-fragment 403 and 500 retry paths; the existing success and 410 cleanup tests remain green.
+- Final verification: `uv run pytest -q` reported `51 passed in 0.44s`; Django check reported no issues; Ruff reported `All checks passed!`; migration drift reported `No changes detected`; `npm test` passed 7 tests; and npm typecheck/build passed (187.8 kB bundle).
 
 ## CSRF handoff fix evidence
 

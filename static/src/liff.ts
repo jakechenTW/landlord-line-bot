@@ -35,6 +35,7 @@ export function cleanRedirectUri(): string {
 export function captureInvitationCredential(): string | null {
   const credential = new URLSearchParams(window.location.hash.slice(1)).get("invite");
   if (credential) {
+    sessionStorage.setItem(INVITATION_STORAGE_KEY, credential);
     history.replaceState(null, "", cleanRedirectUri());
   }
   return credential;
