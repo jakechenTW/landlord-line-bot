@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+
+{% block title %}{{ lease.property.name }}報修{% endblock %}
+
+{% block content %}
+  <p><a href="{% url 'app-lease-detail' lease.id %}">返回租約</a></p>
+  <header class="card">
+    <h1>報修紀錄</h1>
+    <p>{{ lease.property.name }}</p>
+    {% if read_only %}<p>租約已結束，目前僅供查閱。</p>{% endif %}
+    {% if not read_only and membership.role == "tenant" %}
+      <a class="button" href="{% url 'app-maintenance-create' lease.id %}">我要報修</a>
+    {% endif %}
+  </header>
+
+  <section aria-label="報修清單">
+    {% for item in maintenance_requests %}
+      <article class="card">
+        <p><strong>{{ item.status_label }}</strong></p>
+        <h2><a href="{% url 'app-maintenance-detail' item.id %}">{{ item.title }}</a></h2>
+        <p>更新時間：{{ item.updated_at|date:"Y/m/d H:i" }}</p>
+      </article>
+    {% empty %}
+      <p class="card">目前沒有報修紀錄。</p>
+    {% endfor %}
+  </section>
+{% endblock %}

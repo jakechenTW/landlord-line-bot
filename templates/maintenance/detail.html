@@ -1,0 +1,82 @@
+{% extends "base.html" %}
+
+{% block title %}{{ maintenance_request.title }}{% endblock %}
+
+{% block content %}
+  <p><a href="{% url 'app-maintenance-list' maintenance_request.lease_id %}">返回報修紀錄</a></p>
+  <article class="card">
+    <p><strong>{{ maintenance_request.status_label }}</strong></p>
+    <h1>{{ maintenance_request.title }}</h1>
+    <p>{{ maintenance_request.description }}</p>
+    <p>方便聯絡或進入的時間：{{ maintenance_request.contact_window }}</p>
+    <p>建立時間：{{ maintenance_request.created_at|date:"Y/m/d H:i" }}</p>
+    {% if read_only %}<p>租約已結束，目前僅供查閱。</p>{% endif %}
+    {% if error %}<p class="errorlist" role="alert">{{ error }}</p>{% endif %}
+  </article>
+
+  {% if not read_only and transition_action %}
+    <form method="post" class="card">
+      {% csrf_token %}
+      <input type="hidden" name="action" value="transition">
+      <button class="button" type="submit">{{ transition_action.label }}</button>
+    </form>
+  {% endif %}
+
+  <section class="card" aria-labelledby="maintenance-timeline">
+    <h2 id="maintenance-timeline">狀態紀錄</h2>
+    {% for event in maintenance_request.status_events.all %}
+      <p>
+        {{ event.from_status_label }} → {{ event.to_status_label }}
+        · {% firstof event.actor.display_name "使用者" %}
+        · {{ event.created_at|date:"Y/m/d H:i" }}
+      </p>
+    {% empty %}
+      <p>目前尚無狀態變更。</p>
+    {% endfor %}
+  </section>
+
+  <section class="card" aria-labelledby="maintenance-comments">
+    <h2 id="maintenance-comments">留言</h2>
+    {% for comment in maintenance_request.comments.all %}
+      <article>
+        <p><strong>{% firstof comment.author.display_name "使用者" %}</strong></p>
+        <p>{{ comment.body }}</p>
+        <p>{{ comment.created_at|date:"Y/m/d H:i" }}</p>
+      </article>
+    {% empty %}
+      <p>目前尚無留言。</p>
+    {% endfor %}
+    {% if not read_only %}
+      <form method="post">
+        {% csrf_token %}
+        <input type="hidden" name="action" value="comment">
+        <label for="{{ comment_form.body.id_for_label }}">新增留言</label>
+        {{ comment_form.body }}
+        <button class="button" type="submit">送出留言</button>
+      </form>
+    {% endif %}
+  </section>
+
+  <section class="card" aria-labelledby="maintenance-photos">
+    <h2 id="maintenance-photos">照片</h2>
+    {% for attachment in maintenance_request.attachments.all %}
+      <p>
+        <a href="{% url 'app-maintenance-attachment-download' maintenance_request.id attachment.id %}">
+          查看照片 {{ forloop.counter }}
+        </a>
+        · {% firstof attachment.uploaded_by.display_name "使用者" %}
+      </p>
+    {% empty %}
+      <p>目前尚無照片。</p>
+    {% endfor %}
+    {% if not read_only %}
+      <form method="post" enctype="multipart/form-data">
+        {% csrf_token %}
+        <input type="hidden" name="action" value="attachment">
+        <label for="{{ attachment_form.file.id_for_label }}">新增 JPEG 或 PNG 照片</label>
+        {{ attachment_form.file }}
+        <button class="button" type="submit">上傳照片</button>
+      </form>
+    {% endif %}
+  </section>
+{% endblock %}

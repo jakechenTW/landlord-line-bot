@@ -10,6 +10,7 @@ urlpatterns = [
     path("webhooks/line", webhook, name="line-webhook"),
     path("api/auth/", include("apps.accounts.urls")),
     path("api/leases/", include("apps.leases.urls")),
+    path("app/", include("apps.maintenance.urls")),
     path("app/leases/", include(lease_urls.app_urlpatterns)),
     path("app", dashboard.dashboard, name="app-dashboard"),
     path("app/login", dashboard.liff_login, name="app-liff-login"),

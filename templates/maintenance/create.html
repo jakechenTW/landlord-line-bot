@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+
+{% block title %}新增報修{% endblock %}
+
+{% block content %}
+  <p><a href="{% url 'app-maintenance-list' lease.id %}">返回報修紀錄</a></p>
+  <article class="card">
+    <h1>新增報修</h1>
+    <p>{{ lease.property.name }}</p>
+    {% if error %}<p class="errorlist" role="alert">{{ error }}</p>{% endif %}
+    <form method="post">
+      {% csrf_token %}
+      <label for="{{ form.title.id_for_label }}">問題標題</label>
+      {{ form.title }}
+      <label for="{{ form.description.id_for_label }}">問題說明</label>
+      {{ form.description }}
+      <label for="{{ form.contact_window.id_for_label }}">方便聯絡或進入的時間</label>
+      {{ form.contact_window }}
+      <button class="button" type="submit">送出報修</button>
+    </form>
+  </article>
+{% endblock %}

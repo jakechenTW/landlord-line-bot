@@ -12,7 +12,9 @@
       .card { background: #fff; border-radius: 12px; box-shadow: 0 1px 3px #1822301a; margin: .75rem 0; padding: 1rem; }
       .button { background: #06c755; border: 0; border-radius: 8px; color: #fff; display: inline-block; font: inherit; padding: .7rem 1rem; text-decoration: none; }
       label { display: block; font-weight: 600; margin-top: .8rem; }
-      input { box-sizing: border-box; font: inherit; margin-top: .3rem; padding: .55rem; width: 100%; }
+      input, select, textarea { box-sizing: border-box; font: inherit; margin-top: .3rem; padding: .55rem; width: 100%; }
+      textarea { resize: vertical; }
+      a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 3px solid #155eef; outline-offset: 2px; }
       .errorlist { color: #b42318; }
       code { overflow-wrap: anywhere; }
     </style>
