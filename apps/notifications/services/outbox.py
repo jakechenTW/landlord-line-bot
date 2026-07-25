@@ -1,9 +1,20 @@
+"""Transactional notification outbox operations.
+
+Delivery workers own a processing row until ``CLAIM_LEASE_DURATION`` expires.
+Task 4 transitions must clear ``claimed_at`` when a row becomes sent or failed,
+or when a retry returns it to pending with a future ``available_at``.
+"""
+
 from copy import deepcopy
+from datetime import timedelta
 
 from django.db import transaction
+from django.db.models import Case, DateTimeField, F, IntegerField, Q, When
 from django.utils import timezone
 
 from apps.notifications.models import NotificationDelivery
+
+CLAIM_LEASE_DURATION = timedelta(minutes=15)
 
 
 class NotificationCollisionError(ValueError):
@@ -46,18 +57,50 @@ def claim_pending(*, limit: int) -> list[NotificationDelivery]:
     if limit <= 0:
         return []
 
+    claimed_at = timezone.now()
+    stale_before = claimed_at - CLAIM_LEASE_DURATION
     deliveries = list(
         NotificationDelivery.objects.select_for_update(skip_locked=True)
         .filter(
-            status=NotificationDelivery.Status.PENDING,
-            available_at__lte=timezone.now(),
+            Q(
+                status=NotificationDelivery.Status.PENDING,
+                available_at__lte=claimed_at,
+            )
+            | Q(
+                status=NotificationDelivery.Status.PROCESSING,
+                claimed_at__lte=stale_before,
+            )
+            | Q(
+                status=NotificationDelivery.Status.PROCESSING,
+                claimed_at__isnull=True,
+            )
         )
-        .order_by("available_at", "id")[:limit]
+        .annotate(
+            _claim_priority=Case(
+                When(status=NotificationDelivery.Status.PROCESSING, then=0),
+                default=1,
+                output_field=IntegerField(),
+            ),
+            _claim_order_at=Case(
+                When(
+                    status=NotificationDelivery.Status.PROCESSING,
+                    claimed_at__isnull=False,
+                    then=F("claimed_at"),
+                ),
+                default=F("available_at"),
+                output_field=DateTimeField(),
+            ),
+        )
+        .order_by("_claim_priority", "_claim_order_at", "id")[:limit]
     )
     if deliveries:
         NotificationDelivery.objects.filter(
             id__in=[delivery.id for delivery in deliveries]
-        ).update(status=NotificationDelivery.Status.PROCESSING)
+        ).update(
+            status=NotificationDelivery.Status.PROCESSING,
+            claimed_at=claimed_at,
+        )
         for delivery in deliveries:
             delivery.status = NotificationDelivery.Status.PROCESSING
+            delivery.claimed_at = claimed_at
     return deliveries

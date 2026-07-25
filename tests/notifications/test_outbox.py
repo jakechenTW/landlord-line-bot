@@ -6,6 +6,7 @@ from django.utils import timezone
 
 from apps.notifications.models import NotificationDelivery
 from apps.notifications.services.outbox import (
+    CLAIM_LEASE_DURATION,
     NotificationCollisionError,
     claim_pending,
     enqueue_notification,
@@ -136,8 +137,9 @@ def _enqueue(*, user, key, available_at):
 
 
 @pytest.mark.django_db
-def test_claim_pending_claims_due_rows_in_deterministic_order(user):
+def test_claim_pending_claims_due_rows_in_deterministic_order(user, monkeypatch):
     now = timezone.now()
+    monkeypatch.setattr("apps.notifications.services.outbox.timezone.now", lambda: now)
     later = _enqueue(user=user, key="later", available_at=now - timedelta(minutes=1))
     first = _enqueue(user=user, key="first", available_at=now - timedelta(minutes=2))
     second = _enqueue(user=user, key="second", available_at=now - timedelta(minutes=2))
@@ -150,17 +152,19 @@ def test_claim_pending_claims_due_rows_in_deterministic_order(user):
         expected_tied_order[1].id,
     ]
     assert all(delivery.status == NotificationDelivery.Status.PROCESSING for delivery in claimed)
+    assert all(delivery.claimed_at == now for delivery in claimed)
     later.refresh_from_db()
     assert later.status == NotificationDelivery.Status.PENDING
 
 
 @pytest.mark.django_db
-def test_claim_pending_excludes_future_and_nonpending_rows(user):
+def test_claim_pending_excludes_future_and_recent_processing_rows(user):
     now = timezone.now()
     future = _enqueue(user=user, key="future", available_at=now + timedelta(minutes=5))
     processing = _enqueue(user=user, key="processing", available_at=now - timedelta(minutes=5))
     processing.status = NotificationDelivery.Status.PROCESSING
-    processing.save(update_fields=["status"])
+    processing.claimed_at = now
+    processing.save(update_fields=["status", "claimed_at"])
 
     assert claim_pending(limit=10) == []
 
@@ -168,6 +172,91 @@ def test_claim_pending_excludes_future_and_nonpending_rows(user):
     processing.refresh_from_db()
     assert future.status == NotificationDelivery.Status.PENDING
     assert processing.status == NotificationDelivery.Status.PROCESSING
+
+
+@pytest.mark.django_db
+def test_claim_pending_reclaims_stale_processing_after_worker_crash(user, monkeypatch):
+    now = timezone.now()
+    monkeypatch.setattr("apps.notifications.services.outbox.timezone.now", lambda: now)
+    stale = _enqueue(
+        user=user,
+        key="stale-processing",
+        available_at=now - timedelta(hours=1),
+    )
+    stale.status = NotificationDelivery.Status.PROCESSING
+    stale.claimed_at = now - CLAIM_LEASE_DURATION
+    stale.save(update_fields=["status", "claimed_at"])
+
+    claimed = claim_pending(limit=1)
+
+    assert [delivery.id for delivery in claimed] == [stale.id]
+    assert claimed[0].status == NotificationDelivery.Status.PROCESSING
+    assert claimed[0].claimed_at == now
+    stale.refresh_from_db()
+    assert stale.claimed_at == now
+
+
+@pytest.mark.django_db
+def test_claim_pending_treats_legacy_processing_without_claim_timestamp_as_stale(
+    user,
+    monkeypatch,
+):
+    now = timezone.now()
+    monkeypatch.setattr("apps.notifications.services.outbox.timezone.now", lambda: now)
+    unleased = _enqueue(
+        user=user,
+        key="legacy-unleased-processing",
+        available_at=now - timedelta(hours=1),
+    )
+    unleased.status = NotificationDelivery.Status.PROCESSING
+    unleased.save(update_fields=["status"])
+
+    assert [delivery.id for delivery in claim_pending(limit=1)] == [unleased.id]
+
+    unleased.refresh_from_db()
+    assert unleased.claimed_at == now
+
+
+@pytest.mark.django_db
+def test_stale_processing_is_reclaimed_before_new_pending(user, monkeypatch):
+    now = timezone.now()
+    monkeypatch.setattr("apps.notifications.services.outbox.timezone.now", lambda: now)
+    pending = _enqueue(
+        user=user,
+        key="new-pending",
+        available_at=now - timedelta(days=2),
+    )
+    stale = _enqueue(
+        user=user,
+        key="stale-first",
+        available_at=now - timedelta(hours=1),
+    )
+    stale.status = NotificationDelivery.Status.PROCESSING
+    stale.claimed_at = now - CLAIM_LEASE_DURATION - timedelta(seconds=1)
+    stale.save(update_fields=["status", "claimed_at"])
+
+    claimed = claim_pending(limit=1)
+
+    assert [delivery.id for delivery in claimed] == [stale.id]
+    pending.refresh_from_db()
+    assert pending.status == NotificationDelivery.Status.PENDING
+
+
+@pytest.mark.django_db
+def test_claim_pending_excludes_sent_and_failed_rows(user, monkeypatch):
+    now = timezone.now()
+    monkeypatch.setattr("apps.notifications.services.outbox.timezone.now", lambda: now)
+    sent = _enqueue(user=user, key="sent", available_at=now - timedelta(days=1))
+    sent.status = NotificationDelivery.Status.SENT
+    sent.sent_at = now - timedelta(hours=1)
+    sent.claimed_at = now - CLAIM_LEASE_DURATION - timedelta(hours=1)
+    sent.save(update_fields=["status", "sent_at", "claimed_at"])
+    failed = _enqueue(user=user, key="failed", available_at=now - timedelta(days=1))
+    failed.status = NotificationDelivery.Status.FAILED
+    failed.claimed_at = now - CLAIM_LEASE_DURATION - timedelta(hours=1)
+    failed.save(update_fields=["status", "claimed_at"])
+
+    assert claim_pending(limit=10) == []
 
 
 @pytest.mark.django_db
@@ -211,6 +300,7 @@ def test_claim_participates_in_caller_transaction(user):
 
     delivery.refresh_from_db()
     assert delivery.status == NotificationDelivery.Status.PENDING
+    assert delivery.claimed_at is None
 
 
 @pytest.mark.django_db
@@ -276,7 +366,15 @@ def test_concurrent_claimers_receive_disjoint_rows(django_user_model):
 
     user = django_user_model.objects.create_user(line_subject="concurrent-claim-recipient")
     now = timezone.now() - timedelta(minutes=1)
-    deliveries = [_enqueue(user=user, key=f"concurrent-{index}", available_at=now) for index in range(4)]
+    deliveries = [
+        _enqueue(user=user, key=f"concurrent-{index}", available_at=now)
+        for index in range(4)
+    ]
+    stale_at = timezone.now() - CLAIM_LEASE_DURATION - timedelta(minutes=1)
+    for delivery in deliveries[:2]:
+        delivery.status = NotificationDelivery.Status.PROCESSING
+        delivery.claimed_at = stale_at
+        delivery.save(update_fields=["status", "claimed_at"])
 
     def claim_ids():
         close_old_connections()

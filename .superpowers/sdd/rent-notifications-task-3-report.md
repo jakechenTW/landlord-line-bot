@@ -82,3 +82,65 @@ git diff --check
 - PostgreSQL concurrency tests cannot execute under the current SQLite test settings. Their
   coverage is retained for a PostgreSQL CI environment, while the production implementation
   uses PostgreSQL-compatible uniqueness and row-lock primitives.
+
+## Formal review durability fix
+
+Formal review identified that a worker crash could leave a delivery in `processing` forever.
+The fix adds:
+
+- Nullable `claimed_at` plus a `(status, claimed_at)` reclaim index.
+- A documented 15-minute `CLAIM_LEASE_DURATION`, comfortably longer than Task 4's bounded
+  five-second LINE request.
+- Atomic recovery of expired processing rows, including pre-migration processing rows with no
+  claim timestamp.
+- A deterministic stale-first ordering: expired processing work is ordered by its prior claim
+  time, then due pending work by `available_at`; primary key breaks ties.
+- A refreshed `claimed_at` in both persisted and returned objects on every claim.
+- Explicit transition guidance: Task 4 must clear `claimed_at` when marking sent/failed or
+  returning a delivery to pending for retry. This is documented rather than constrained so
+  multi-field transitions are not made brittle.
+
+### Fix RED evidence
+
+After adding stale-claim tests and before adding the field/constant:
+
+```text
+ImportError: cannot import name 'CLAIM_LEASE_DURATION'
+1 error during collection
+```
+
+### Fix GREEN evidence
+
+Focused outbox suite:
+
+```text
+17 passed, 2 skipped in 0.20s
+```
+
+Full regression suite:
+
+```text
+154 passed, 2 skipped in 3.10s
+```
+
+The PostgreSQL-only concurrency claim test now mixes stale processing and due pending rows and
+asserts two workers receive disjoint complete sets.
+
+Additional fresh verification:
+
+```text
+uv run ruff check .
+All checks passed!
+
+env DJANGO_SETTINGS_MODULE=config.settings.test uv run python manage.py check
+System check identified no issues (0 silenced).
+
+env DJANGO_SETTINGS_MODULE=config.settings.test uv run python manage.py makemigrations --check --dry-run
+No changes detected
+
+uv lock --check
+Resolved 62 packages in 1ms
+
+git diff --check
+(clean)
+```

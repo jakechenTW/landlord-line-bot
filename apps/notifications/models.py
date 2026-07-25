@@ -18,6 +18,7 @@ class NotificationDelivery(models.Model):
     event_type = models.CharField(max_length=128)
     payload = models.JSONField()
     available_at = models.DateTimeField()
+    claimed_at = models.DateTimeField(null=True, blank=True)
     status = models.CharField(
         max_length=16,
         choices=Status.choices,
@@ -33,6 +34,10 @@ class NotificationDelivery(models.Model):
             models.Index(
                 fields=("status", "available_at"),
                 name="notification_claim_idx",
+            ),
+            models.Index(
+                fields=("status", "claimed_at"),
+                name="notification_reclaim_idx",
             ),
             models.Index(
                 fields=("recipient", "status"),
