@@ -7,7 +7,8 @@ production container releases from semantic-version tags.
 
 ## Workflow architecture
 
-Use two workflows with separate responsibilities:
+Use two entry workflows with separate responsibilities and one reusable quality
+workflow:
 
 - `.github/workflows/ci.yml` is a read-only quality gate for pull requests and
   pushes to `main`.
@@ -15,6 +16,9 @@ Use two workflows with separate responsibilities:
   matching `v*.*.*`. It validates the same source revision, publishes the
   production image to GitHub Container Registry (GHCR), and creates a GitHub
   Release only after validation and image publication succeed.
+- `.github/workflows/_quality.yml` contains the shared Python and frontend jobs
+  called by both entry workflows, preventing their validation commands from
+  drifting apart.
 
 Keeping the workflows separate makes the release-only `packages: write` and
 `contents: write` permissions easy to audit. Both workflows use concurrency
@@ -112,7 +116,8 @@ document how to push a tag and where to copy the resulting GHCR digest.
 
 ## Testing and acceptance
 
-Repository tests parse both workflow files with PyYAML and assert:
+Repository tests parse the machine-readable workflow files with PyYAML and
+assert:
 
 - CI triggers on pull requests and pushes to `main`.
 - Releases trigger only on `v*.*.*` tags.
@@ -123,6 +128,9 @@ Repository tests parse both workflow files with PyYAML and assert:
   repository.
 - GitHub Release creation depends on successful validation and image
   publication.
+
+Human-facing deployment prose is reviewed directly instead of being locked to
+exact wording by brittle text assertions.
 
 Local verification runs the workflow contract tests, the complete Python test
 suite, Ruff, mypy, npm tests, npm typechecking, the frontend build, and a local

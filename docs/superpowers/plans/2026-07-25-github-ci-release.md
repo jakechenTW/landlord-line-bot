@@ -4,7 +4,7 @@
 
 **Goal:** Add GitHub Actions CI for pull requests and `main`, plus tag-driven multi-architecture GHCR and GitHub releases.
 
-**Architecture:** Keep read-only CI and privileged release automation in separate workflow files. Exercise both workflows through repository-level YAML contract tests, run Python and frontend validation in parallel, and allow image publication and GitHub Release creation only through explicit job dependencies.
+**Architecture:** Keep read-only CI and privileged release automation in separate entry workflows, with a reusable quality workflow that runs Python and frontend validation in parallel for both callers. Exercise the machine-readable workflows through repository-level YAML contract tests, and allow image publication and GitHub Release creation only through explicit job dependencies.
 
 **Tech Stack:** GitHub Actions, Python 3.13, uv 0.9.17, Django 5.2, pytest, Ruff, mypy, Node.js 24, npm, Vitest, TypeScript, Docker Buildx, QEMU, GHCR, GitHub CLI.
 
@@ -20,6 +20,8 @@
 - Production images target `linux/amd64` and `linux/arm64`.
 - No production application secret or custom registry secret is used.
 - GitHub Actions are referenced by current stable major versions: `actions/checkout@v6`, `actions/setup-python@v6`, `actions/setup-node@v6`, `astral-sh/setup-uv@v8`, `docker/login-action@v4`, `docker/setup-qemu-action@v4`, `docker/setup-buildx-action@v4`, `docker/metadata-action@v6`, and `docker/build-push-action@v7`.
+- Python and frontend validation logic is defined once in `.github/workflows/_quality.yml` and called by both entry workflows.
+- Human-facing deployment prose is reviewed directly; automated tests cover machine-readable workflow behavior rather than exact documentation wording.
 
 ---
 
@@ -27,11 +29,12 @@
 
 **Files:**
 - Create: `tests/core/test_github_workflows.py`
+- Create: `.github/workflows/_quality.yml`
 - Create: `.github/workflows/ci.yml`
 
 **Interfaces:**
 - Produces: `load_workflow(name: str) -> dict[str, object]`, a test helper that preserves the literal YAML key `on`.
-- Produces: the required GitHub status jobs `Python`, `Frontend`, and `Container`.
+- Produces: reusable `Python` and `Frontend` quality jobs plus the CI-only `Container` job.
 
 - [ ] **Step 1: Write the failing CI contract tests**
 
@@ -79,8 +82,8 @@ def test_ci_triggers_and_permissions_are_read_only():
 
 
 def test_ci_runs_all_language_and_container_checks():
-    workflow = load_workflow("ci.yml")
-    jobs = workflow["jobs"]
+    quality = load_workflow("_quality.yml")
+    jobs = quality["jobs"]
 
     python_commands = job_commands(jobs["python"])
     assert "uv sync --frozen" in python_commands
@@ -95,20 +98,23 @@ def test_ci_runs_all_language_and_container_checks():
     assert "npm run build" in frontend_commands
     assert "git diff --exit-code -- static/dist/liff.js" in frontend_commands
 
-    assert jobs["container"]["needs"] == ["python", "frontend"]
+    workflow = load_workflow("ci.yml")
+    assert workflow["jobs"]["quality"]["uses"] == "./.github/workflows/_quality.yml"
+    assert workflow["jobs"]["container"]["needs"] == ["quality"]
     build_step = next(
         step
-        for step in jobs["container"]["steps"]
+        for step in workflow["jobs"]["container"]["steps"]
         if step.get("uses") == "docker/build-push-action@v7"
     )
     assert build_step["with"]["push"] == "false"
 
 
 def test_ci_actions_use_stable_major_versions():
-    workflow = load_workflow("ci.yml")
+    workflows = (load_workflow("_quality.yml"), load_workflow("ci.yml"))
+    actions = set().union(*(used_actions(workflow) for workflow in workflows))
 
-    assert used_actions(workflow)
-    assert all(re.fullmatch(r"[^@]+@v[1-9][0-9]*", action) for action in used_actions(workflow))
+    assert actions
+    assert all(re.fullmatch(r"[^@]+@v[1-9][0-9]*", action) for action in actions)
 ```
 
 - [ ] **Step 2: Run the CI contract tests to verify they fail**
@@ -119,27 +125,20 @@ Run:
 uv run pytest tests/core/test_github_workflows.py -q
 ```
 
-Expected: FAIL with `FileNotFoundError` for `.github/workflows/ci.yml`.
+Expected: FAIL with `FileNotFoundError` for `.github/workflows/_quality.yml`.
 
-- [ ] **Step 3: Create the read-only CI workflow**
+- [ ] **Step 3: Create the reusable quality workflow and read-only CI entry workflow**
 
-Create `.github/workflows/ci.yml` with:
+Create `.github/workflows/_quality.yml` with:
 
 ```yaml
-name: CI
+name: Quality
 
 on:
-  pull_request: {}
-  push:
-    branches:
-      - main
+  workflow_call: {}
 
 permissions:
   contents: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
 
 jobs:
   python:
@@ -173,12 +172,35 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - run: git diff --exit-code -- static/dist/liff.js
+```
+
+Create `.github/workflows/ci.yml` with:
+
+```yaml
+name: CI
+
+on:
+  pull_request: {}
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    name: Quality
+    uses: ./.github/workflows/_quality.yml
 
   container:
     name: Container
     needs:
-      - python
-      - frontend
+      - quality
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -206,7 +228,7 @@ Expected: all tests pass.
 - [ ] **Step 5: Commit the CI workflow**
 
 ```bash
-git add .github/workflows/ci.yml tests/core/test_github_workflows.py
+git add .github/workflows/_quality.yml .github/workflows/ci.yml tests/core/test_github_workflows.py
 git commit -m "ci: add pull request quality gates"
 ```
 
@@ -217,7 +239,7 @@ git commit -m "ci: add pull request quality gates"
 - Create: `.github/workflows/release.yml`
 
 **Interfaces:**
-- Consumes: the same Python and frontend commands enforced for CI.
+- Consumes: `.github/workflows/_quality.yml`, the same Python and frontend validation used by CI.
 - Produces: `image.outputs.digest`, the immutable GHCR manifest digest used by the final release job.
 - Produces: GHCR tags for exact SemVer, stable moving versions, full Git SHA, and stable `latest`.
 
@@ -233,7 +255,9 @@ def test_release_trigger_permissions_and_dependency_chain():
     assert workflow["on"] == {"push": {"tags": ["v*.*.*"]}}
     assert workflow["permissions"] == {"contents": "read"}
     assert workflow["concurrency"]["cancel-in-progress"] == "false"
-    assert jobs["image"]["needs"] == ["validate-tag", "python", "frontend"]
+    assert jobs["quality"]["needs"] == ["validate-tag"]
+    assert jobs["quality"]["uses"] == "./.github/workflows/_quality.yml"
+    assert jobs["image"]["needs"] == ["validate-tag", "quality"]
     assert jobs["image"]["permissions"] == {
         "contents": "read",
         "packages": "write",
@@ -248,21 +272,6 @@ def test_release_revalidates_source_and_publishes_multi_platform_image():
     jobs = workflow["jobs"]
 
     assert "GITHUB_REF_NAME" in job_commands(jobs["validate-tag"])
-    for command in (
-        "uv sync --frozen",
-        "uv run ruff check .",
-        "uv run mypy .",
-        "uv run pytest",
-    ):
-        assert command in job_commands(jobs["python"])
-    for command in (
-        "npm ci",
-        "npm test",
-        "npm run typecheck",
-        "npm run build",
-        "git diff --exit-code -- static/dist/liff.js",
-    ):
-        assert command in job_commands(jobs["frontend"])
 
     image_steps = jobs["image"]["steps"]
     login = next(step for step in image_steps if step.get("uses") == "docker/login-action@v4")
@@ -348,48 +357,17 @@ jobs:
             exit 1
           fi
 
-  python:
-    name: Python
+  quality:
+    name: Quality
     needs:
       - validate-tag
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.13"
-      - uses: astral-sh/setup-uv@v8
-        with:
-          version: "0.9.17"
-          enable-cache: true
-      - run: uv sync --frozen
-      - run: uv run ruff check .
-      - run: uv run mypy .
-      - run: uv run pytest
-
-  frontend:
-    name: Frontend
-    needs:
-      - validate-tag
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
-        with:
-          node-version: "24"
-          cache: npm
-      - run: npm ci
-      - run: npm test
-      - run: npm run typecheck
-      - run: npm run build
-      - run: git diff --exit-code -- static/dist/liff.js
+    uses: ./.github/workflows/_quality.yml
 
   image:
     name: Publish image
     needs:
       - validate-tag
-      - python
-      - frontend
+      - quality
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -482,39 +460,13 @@ git commit -m "ci: publish tagged container releases"
 ### Task 3: Operator documentation and release verification
 
 **Files:**
-- Modify: `tests/core/test_packaging.py`
 - Modify: `docs/operations/deployment.md`
 
 **Interfaces:**
 - Consumes: the release workflow’s `vMAJOR.MINOR.PATCH` tag interface and GHCR digest output.
 - Produces: an operator procedure for initiating, locating, and deploying a release.
 
-- [ ] **Step 1: Add a failing deployment-guide contract**
-
-Append to `test_operations_guide_covers_required_runbook_sections` in
-`tests/core/test_packaging.py`:
-
-```python
-    assert "## CI and release automation" in guide
-    assert "git push origin v1.2.3" in guide
-    assert "ghcr.io/jakechenTW/landlord-line-bot" in guide
-    assert "packages: write" in guide
-    assert "contents: write" in guide
-    assert "protected tag" in guide
-    assert "deploy by digest" in guide
-```
-
-- [ ] **Step 2: Run the documentation contract to verify it fails**
-
-Run:
-
-```bash
-uv run pytest tests/core/test_packaging.py::test_operations_guide_covers_required_runbook_sections -q
-```
-
-Expected: FAIL because the deployment guide has no `CI and release automation` section.
-
-- [ ] **Step 3: Document CI, release, and repository setup**
+- [ ] **Step 1: Document CI, release, and repository setup**
 
 Add `## CI and release automation` before the existing `## Deploy` section in
 `docs/operations/deployment.md`. State all of the following explicitly:
@@ -534,7 +486,7 @@ Add `## CI and release automation` before the existing `## Deploy` section in
   notes and deploy by digest through `APP_IMAGE`.
 - Failed validation or image publication does not create a GitHub Release.
 
-- [ ] **Step 4: Run the complete local release gate**
+- [ ] **Step 2: Run the complete local release gate**
 
 Run:
 
@@ -552,7 +504,7 @@ docker build -t landlord-line-bot:ci-test .
 Expected: every command exits 0, the frontend bundle remains unchanged, and the
 container image builds successfully.
 
-- [ ] **Step 5: Inspect workflow syntax and the final diff**
+- [ ] **Step 3: Inspect workflow syntax and the final diff**
 
 Run:
 
@@ -563,11 +515,11 @@ git status --short
 ```
 
 Expected: YAML parsing and diff checks exit 0; status lists only the intended
-workflow, test, documentation, spec, and plan changes.
+workflow, workflow-test, documentation, and plan changes.
 
-- [ ] **Step 6: Commit the operator documentation**
+- [ ] **Step 4: Commit the operator documentation**
 
 ```bash
-git add docs/operations/deployment.md tests/core/test_packaging.py
+git add docs/operations/deployment.md
 git commit -m "docs: document tagged release operations"
 ```
