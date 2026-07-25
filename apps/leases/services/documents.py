@@ -103,12 +103,13 @@ def mark_effective_document(*, document, actor) -> LeaseDocument:
         raise LeaseDocument.DoesNotExist
 
     previous = next((item for item in documents if item.is_effective), None)
-    LeaseDocument.objects.filter(lease=locked_lease, is_effective=True).exclude(
-        pk=locked_document.pk
-    ).update(is_effective=False)
+    for item in documents:
+        if item.is_effective and item.pk != locked_document.pk:
+            item.is_effective = False
+            item.save(update_fields={"is_effective"})
     if not locked_document.is_effective:
         locked_document.is_effective = True
-        locked_document.save(update_fields=["is_effective"])
+        locked_document.save(update_fields={"is_effective"})
 
     record_event(
         actor=actor,

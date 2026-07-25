@@ -101,6 +101,17 @@ class LeaseMember(models.Model):
         ]
 
 
+class LeaseDocumentQuerySet(models.QuerySet):
+    def update(self, **kwargs):
+        raise ValidationError("Lease document versions are immutable.")
+
+    def bulk_update(self, objs, fields, batch_size=None):
+        raise ValidationError("Lease document versions are immutable.")
+
+    def delete(self):
+        raise ValidationError("Lease document versions are immutable.")
+
+
 class LeaseDocument(models.Model):
     class Kind(models.TextChoices):
         UNSIGNED = "unsigned", "Unsigned"
@@ -111,7 +122,7 @@ class LeaseDocument(models.Model):
         GENERATED = "generated", "Generated"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    lease = models.ForeignKey(Lease, on_delete=models.CASCADE, related_name="documents")
+    lease = models.ForeignKey(Lease, on_delete=models.PROTECT, related_name="documents")
     version = models.PositiveIntegerField()
     kind = models.CharField(max_length=16, choices=Kind.choices)
     source = models.CharField(max_length=16, choices=Source.choices)
@@ -130,6 +141,24 @@ class LeaseDocument(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     disabled_at = models.DateTimeField(null=True, blank=True)
 
+    objects = LeaseDocumentQuerySet.as_manager()
+
+    IMMUTABLE_FIELDS = (
+        "lease_id",
+        "version",
+        "kind",
+        "source",
+        "storage_key",
+        "original_name",
+        "content_type",
+        "size",
+        "sha256",
+        "template_version",
+        "created_by_id",
+        "created_at",
+        "disabled_at",
+    )
+
     class Meta:
         constraints = [
             models.UniqueConstraint(
@@ -142,6 +171,19 @@ class LeaseDocument(models.Model):
                 name="unique_effective_lease_document",
             ),
         ]
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            update_fields = set(kwargs.get("update_fields") or ())
+            if update_fields != {"is_effective"}:
+                raise ValidationError("Lease document versions are immutable.")
+            stored = type(self)._base_manager.only(*self.IMMUTABLE_FIELDS).get(pk=self.pk)
+            if any(getattr(self, field) != getattr(stored, field) for field in self.IMMUTABLE_FIELDS):
+                raise ValidationError("Lease document versions are immutable.")
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError("Lease document versions are immutable.")
 
 
 class Invitation(models.Model):

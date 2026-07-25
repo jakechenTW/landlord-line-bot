@@ -4,6 +4,7 @@ from unittest.mock import patch
 import pytest
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db.models.deletion import ProtectedError
 
 from apps.audit.models import AuditEvent
 from apps.documents.storage import StoredObject
@@ -46,6 +47,13 @@ def store_file(monkeypatch):
         )
 
     monkeypatch.setattr("apps.leases.services.documents.store_private_file", store_private_file)
+
+
+@pytest.fixture
+def lease_document(landlord, lease, pdf_file, store_file):
+    return add_lease_document(
+        lease=lease, actor=landlord, file=pdf_file, kind="signed", source="upload"
+    )
 
 
 def test_new_upload_creates_version_without_overwriting(landlord, lease, pdf_file, store_file):
@@ -186,3 +194,113 @@ def test_cleanup_failure_does_not_hide_metadata_failure(landlord, lease, pdf_fil
         pytest.raises(RuntimeError, match="database unavailable"),
     ):
         add_lease_document(lease=lease, actor=landlord, file=pdf_file, kind="signed", source="upload")
+
+
+def test_audit_persistence_failure_deletes_stored_blob_and_reraises(landlord, lease, pdf_file):
+    stored = StoredObject(
+        key="leases/example/random.pdf",
+        size=len(b"%PDF-lease"),
+        content_type="application/pdf",
+        sha256=hashlib.sha256(b"%PDF-lease").hexdigest(),
+    )
+
+    with (
+        patch("apps.leases.services.documents.store_private_file", return_value=stored),
+        patch("apps.leases.services.documents.delete_private_file") as delete_private_file,
+        patch(
+            "apps.leases.services.documents.record_event",
+            side_effect=RuntimeError("audit unavailable"),
+        ),
+        pytest.raises(RuntimeError, match="audit unavailable"),
+    ):
+        add_lease_document(lease=lease, actor=landlord, file=pdf_file, kind="signed", source="upload")
+
+    delete_private_file.assert_called_once_with(key=stored.key)
+
+
+def test_document_metadata_cannot_be_changed_on_existing_instance(lease_document):
+    lease_document.kind = LeaseDocument.Kind.UNSIGNED
+
+    with pytest.raises(ValidationError):
+        lease_document.save()
+
+
+def test_existing_document_can_only_save_effective_flag(lease_document):
+    lease_document.is_effective = True
+
+    lease_document.save(update_fields={"is_effective"})
+
+    lease_document.refresh_from_db()
+    assert lease_document.is_effective
+
+
+@pytest.mark.parametrize(
+    "updates",
+    [
+        {"kind": LeaseDocument.Kind.UNSIGNED},
+        {"is_effective": True},
+    ],
+)
+def test_document_queryset_update_is_rejected(lease_document, updates):
+    with pytest.raises(ValidationError):
+        LeaseDocument.objects.filter(pk=lease_document.pk).update(**updates)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("kind", LeaseDocument.Kind.UNSIGNED),
+        ("is_effective", True),
+    ],
+)
+def test_document_bulk_update_is_rejected(lease_document, field, value):
+    setattr(lease_document, field, value)
+
+    with pytest.raises(ValidationError):
+        LeaseDocument.objects.bulk_update([lease_document], [field])
+
+
+def test_document_instance_delete_is_rejected(lease_document):
+    with pytest.raises(ValidationError):
+        lease_document.delete()
+
+
+def test_document_queryset_delete_is_rejected(lease_document):
+    with pytest.raises(ValidationError):
+        LeaseDocument.objects.filter(pk=lease_document.pk).delete()
+
+
+def test_lease_delete_is_protected_by_document(lease, another_user):
+    LeaseDocument.objects.create(
+        lease=lease,
+        version=1,
+        kind=LeaseDocument.Kind.SIGNED,
+        source=LeaseDocument.Source.UPLOAD,
+        storage_key="leases/example/document",
+        original_name="signed.pdf",
+        content_type="application/pdf",
+        size=1,
+        sha256="0" * 64,
+        created_by=another_user,
+    )
+
+    with pytest.raises(ProtectedError):
+        lease.delete()
+
+
+def test_creator_delete_is_protected_by_document(lease, another_user):
+    LeaseDocument.objects.create(
+        lease=lease,
+        version=1,
+        kind=LeaseDocument.Kind.SIGNED,
+        source=LeaseDocument.Source.UPLOAD,
+        storage_key="leases/example/document",
+        original_name="signed.pdf",
+        content_type="application/pdf",
+        size=1,
+        sha256="0" * 64,
+        created_by=another_user,
+    )
+
+    with pytest.raises(ProtectedError):
+        another_user.delete()
