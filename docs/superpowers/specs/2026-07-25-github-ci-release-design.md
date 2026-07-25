@@ -65,7 +65,8 @@ validation succeeds, the image job:
 1. Logs in to `ghcr.io` with the built-in `GITHUB_TOKEN`.
 2. Builds the existing production `Dockerfile` for `linux/amd64` and
    `linux/arm64`.
-3. Pushes the image to `ghcr.io/jakechenTW/landlord-line-bot`.
+3. Pushes the image to the canonical lowercase repository
+   `ghcr.io/jakechentw/landlord-line-bot`.
 4. Applies the exact version tag, major/minor convenience tags, and an immutable
    Git SHA tag. It applies `latest` only for a stable release, not a prerelease.
 5. Captures the pushed manifest digest in the job summary.
@@ -73,7 +74,9 @@ validation succeeds, the image job:
 A final release job receives the pushed digest, creates a GitHub Release with
 generated notes, and marks semantic-version prereleases accordingly. A failed
 validation, build, or image push therefore cannot produce a release page that
-points to a missing image.
+points to a missing image. Because this job does not check out the repository,
+it sets `GH_REPO` from `github.repository` so every GitHub CLI invocation has
+deterministic repository context.
 
 The release workflow defaults to `contents: read`. The image job receives only
 `packages: write`, and the final release job receives only `contents: write`;
@@ -126,8 +129,11 @@ assert:
 - All required Python, Node, and Docker commands are present.
 - The release build targets AMD64 and ARM64 and pushes to the expected GHCR
   repository.
+- The canonical lowercase GHCR image name is propagated to metadata, the image
+  summary, and release notes without deriving it from mixed-case repository
+  metadata.
 - GitHub Release creation depends on successful validation and image
-  publication.
+  publication, and the final job gives GitHub CLI explicit repository context.
 
 Human-facing deployment prose is reviewed directly instead of being locked to
 exact wording by brittle text assertions.

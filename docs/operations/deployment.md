@@ -54,9 +54,10 @@ backup procedure.
 Every pull request and every push to `main` runs the Python checks, frontend
 checks, and a non-publishing container build. Before enabling releases, confirm
 that the repository's Actions settings permit workflows to request
-`packages: write` and `contents: write` permissions for `GITHUB_TOKEN`; no
-custom registry secret is needed. Restrict production release authority by
-protecting tags with a `v*` tag rule and limiting who may create those tags.
+`packages: write` and `contents: write` permissions for `GITHUB_TOKEN`. The
+publishing workflow uses that built-in token and requires no custom registry
+secret. Restrict production release authority by protecting tags with a `v*`
+tag rule and limiting who may create those tags.
 
 To initiate a stable production release, create and push a semantic-version
 tag:
@@ -68,7 +69,7 @@ git push origin v1.2.3
 
 The release workflow accepts `vMAJOR.MINOR.PATCH` tags and prerelease tags in
 the form `vMAJOR.MINOR.PATCH-prerelease`. It publishes to
-`ghcr.io/jakechenTW/landlord-line-bot`. A stable `v1.2.3` release publishes
+`ghcr.io/jakechentw/landlord-line-bot`. A stable `v1.2.3` release publishes
 the `1.2.3`, `1.2`, `1`, `sha-<full-git-sha>`, and `latest` tags. A prerelease
 such as `v1.2.3-rc.1` publishes only its exact version and
 `sha-<full-git-sha>` tags, does not advance the moving tags, and creates a
@@ -76,8 +77,30 @@ prerelease GitHub Release.
 
 Copy the immutable image digest from the release workflow summary or the
 GitHub Release notes and set `APP_IMAGE` to
-`ghcr.io/jakechenTW/landlord-line-bot@sha256:...` when deploying. Failed tag
+`ghcr.io/jakechentw/landlord-line-bot@sha256:...` when deploying. Failed tag
 validation or image publication does not create a GitHub Release.
+
+A clean deployment host must be able to read the GHCR package before
+`docker compose pull`. Choose one access model:
+
+- Make the package public in its GitHub package settings. Public GHCR packages
+  can be pulled anonymously, so the host does not run `docker login`.
+- Keep the package private and log in with an operator-controlled deployment
+  account credential limited to `read:packages`. Do not reuse the publishing
+  workflow's `GITHUB_TOKEN`, store the credential in the repository, or add it
+  to the application's `.env`. Enter it without placing it in shell history:
+
+  ```bash
+  read -rsp "GHCR token: " GHCR_READ_TOKEN
+  printf '%s' "$GHCR_READ_TOKEN" |
+    docker login ghcr.io --username DEPLOYMENT_ACCOUNT --password-stdin
+  unset GHCR_READ_TOKEN
+  ```
+
+The publishing workflow still needs no custom registry secret. A private
+package nevertheless requires each deployment host to authenticate before
+pulling; configure the host's Docker credential store according to the
+operator's secret-management policy.
 
 ## Deploy
 

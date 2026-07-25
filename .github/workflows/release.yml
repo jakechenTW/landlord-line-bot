@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+env:
+  IMAGE: ghcr.io/jakechentw/landlord-line-bot
+
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
@@ -55,7 +58,7 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ${{ env.IMAGE }}
           flavor: latest=false
           tags: |
             type=semver,pattern={{version}}
@@ -78,7 +81,7 @@ jobs:
       - name: Record immutable image
         run: |
           echo "### Container image" >> "$GITHUB_STEP_SUMMARY"
-          echo "\`ghcr.io/${{ github.repository }}@${{ steps.build.outputs.digest }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`${IMAGE}@${{ steps.build.outputs.digest }}\`" >> "$GITHUB_STEP_SUMMARY"
 
   github-release:
     name: Create GitHub Release
@@ -89,8 +92,8 @@ jobs:
       contents: write
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
       TAG: ${{ github.ref_name }}
-      IMAGE: ghcr.io/${{ github.repository }}
       DIGEST: ${{ needs.image.outputs.digest }}
     steps:
       - name: Create release

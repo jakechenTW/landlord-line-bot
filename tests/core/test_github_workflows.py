@@ -6,6 +6,7 @@ import yaml
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW_ROOT = PROJECT_ROOT / ".github" / "workflows"
+CANONICAL_IMAGE = "ghcr.io/jakechentw/landlord-line-bot"
 
 
 def load_workflow(name: str) -> dict[str, object]:
@@ -120,18 +121,42 @@ def test_release_revalidates_source_and_publishes_multi_platform_image():
     )
     assert build["with"]["platforms"] == "linux/amd64,linux/arm64"
     assert build["with"]["push"] == "true"
-    assert "ghcr.io/${{ github.repository }}" in metadata["with"]["images"]
+
+
+def test_release_uses_canonical_image_name_everywhere():
+    workflow = load_workflow("release.yml")
+    jobs = workflow["jobs"]
+
+    assert workflow["env"]["IMAGE"] == CANONICAL_IMAGE
+
+    metadata = next(
+        step
+        for step in jobs["image"]["steps"]
+        if step.get("uses") == "docker/metadata-action@v6"
+    )
+    assert metadata["with"]["images"] == "${{ env.IMAGE }}"
+
+    summary = next(
+        step for step in jobs["image"]["steps"] if step.get("name") == "Record immutable image"
+    )
+    assert "${IMAGE}@${{ steps.build.outputs.digest }}" in summary["run"]
+
+    assert "Container image: ${IMAGE}@${DIGEST}" in job_commands(
+        jobs["github-release"]
+    )
 
 
 def test_release_is_created_last_with_generated_notes_and_digest():
     workflow = load_workflow("release.yml")
-    command = job_commands(workflow["jobs"]["github-release"])
+    release_job = workflow["jobs"]["github-release"]
+    command = job_commands(release_job)
 
     assert "gh release create" in command
     assert "--verify-tag" in command
     assert "--generate-notes" in command
     assert "--prerelease" in command
-    assert "needs.image.outputs.digest" in str(workflow["jobs"]["github-release"])
+    assert "needs.image.outputs.digest" in str(release_job)
+    assert release_job["env"]["GH_REPO"] == "${{ github.repository }}"
 
 
 def test_release_actions_use_stable_major_versions():

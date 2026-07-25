@@ -18,6 +18,11 @@
 - Stable releases publish exact, major/minor, major, full-SHA, and `latest` tags.
 - Prereleases publish only exact and full-SHA tags and create a prerelease GitHub Release.
 - Production images target `linux/amd64` and `linux/arm64`.
+- The canonical image repository is `ghcr.io/jakechentw/landlord-line-bot`;
+  workflow metadata, summaries, and release notes all consume that lowercase
+  value.
+- The checkout-free GitHub Release job sets `GH_REPO` to
+  `${{ github.repository }}` so GitHub CLI targets the triggering repository.
 - No production application secret or custom registry secret is used.
 - GitHub Actions are referenced by current stable major versions: `actions/checkout@v6`, `actions/setup-python@v6`, `actions/setup-node@v6`, `astral-sh/setup-uv@v8`, `docker/login-action@v4`, `docker/setup-qemu-action@v4`, `docker/setup-buildx-action@v4`, `docker/metadata-action@v6`, and `docker/build-push-action@v7`.
 - Python and frontend validation logic is defined once in `.github/workflows/_quality.yml` and called by both entry workflows.
@@ -49,6 +54,7 @@ import yaml
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW_ROOT = PROJECT_ROOT / ".github" / "workflows"
+CANONICAL_IMAGE = "ghcr.io/jakechentw/landlord-line-bot"
 
 
 def load_workflow(name: str) -> dict[str, object]:
@@ -294,18 +300,42 @@ def test_release_revalidates_source_and_publishes_multi_platform_image():
     )
     assert build["with"]["platforms"] == "linux/amd64,linux/arm64"
     assert build["with"]["push"] == "true"
-    assert "ghcr.io/${{ github.repository }}" in metadata["with"]["images"]
+
+
+def test_release_uses_canonical_image_name_everywhere():
+    workflow = load_workflow("release.yml")
+    jobs = workflow["jobs"]
+
+    assert workflow["env"]["IMAGE"] == CANONICAL_IMAGE
+
+    metadata = next(
+        step
+        for step in jobs["image"]["steps"]
+        if step.get("uses") == "docker/metadata-action@v6"
+    )
+    assert metadata["with"]["images"] == "${{ env.IMAGE }}"
+
+    summary = next(
+        step for step in jobs["image"]["steps"] if step.get("name") == "Record immutable image"
+    )
+    assert "${IMAGE}@${{ steps.build.outputs.digest }}" in summary["run"]
+
+    assert "Container image: ${IMAGE}@${DIGEST}" in job_commands(
+        jobs["github-release"]
+    )
 
 
 def test_release_is_created_last_with_generated_notes_and_digest():
     workflow = load_workflow("release.yml")
-    command = job_commands(workflow["jobs"]["github-release"])
+    release_job = workflow["jobs"]["github-release"]
+    command = job_commands(release_job)
 
     assert "gh release create" in command
     assert "--verify-tag" in command
     assert "--generate-notes" in command
     assert "--prerelease" in command
-    assert "needs.image.outputs.digest" in str(workflow["jobs"]["github-release"])
+    assert "needs.image.outputs.digest" in str(release_job)
+    assert release_job["env"]["GH_REPO"] == "${{ github.repository }}"
 
 
 def test_release_actions_use_stable_major_versions():
@@ -339,6 +369,9 @@ on:
 
 permissions:
   contents: read
+
+env:
+  IMAGE: ghcr.io/jakechentw/landlord-line-bot
 
 concurrency:
   group: release-${{ github.ref }}
@@ -387,7 +420,7 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ${{ env.IMAGE }}
           flavor: latest=false
           tags: |
             type=semver,pattern={{version}}
@@ -410,7 +443,7 @@ jobs:
       - name: Record immutable image
         run: |
           echo "### Container image" >> "$GITHUB_STEP_SUMMARY"
-          echo "\`ghcr.io/${{ github.repository }}@${{ steps.build.outputs.digest }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`${IMAGE}@${{ steps.build.outputs.digest }}\`" >> "$GITHUB_STEP_SUMMARY"
 
   github-release:
     name: Create GitHub Release
@@ -421,8 +454,8 @@ jobs:
       contents: write
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
       TAG: ${{ github.ref_name }}
-      IMAGE: ghcr.io/${{ github.repository }}
       DIGEST: ${{ needs.image.outputs.digest }}
     steps:
       - name: Create release
@@ -482,9 +515,12 @@ Add `## CI and release automation` before the existing `## Deploy` section in
   `git push origin v1.2.3`.
 - Stable and prerelease GHCR tag behavior matches the design spec.
 - The published repository is
-  `ghcr.io/jakechenTW/landlord-line-bot`.
+  `ghcr.io/jakechentw/landlord-line-bot`.
 - Operators copy the digest from the release workflow summary or GitHub Release
   notes and deploy by digest through `APP_IMAGE`.
+- Clean deployment hosts can pull anonymously when the package is public; if it
+  remains private, operators authenticate before pulling with an
+  operator-controlled credential limited to `read:packages`.
 - Failed validation or image publication does not create a GitHub Release.
 
 - [ ] **Step 2: Run the complete local release gate**
