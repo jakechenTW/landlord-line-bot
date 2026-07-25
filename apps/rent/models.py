@@ -1,3 +1,6 @@
+import uuid
+
+from django.conf import settings
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 
@@ -68,3 +71,68 @@ class RentPeriod(models.Model):
 
     def is_overdue(self, *, on):
         return self.status == self.Status.WAITING and self.due_on < on
+
+
+class PaymentReport(models.Model):
+    class Status(models.TextChoices):
+        SUBMITTED = "submitted", "Submitted"
+        CONFIRMED = "confirmed", "Confirmed"
+        RETURNED = "returned", "Returned"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    period = models.ForeignKey(
+        RentPeriod,
+        on_delete=models.CASCADE,
+        related_name="payment_reports",
+    )
+    submitted_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="submitted_payment_reports",
+    )
+    note = models.TextField(blank=True)
+    proof_storage_key = models.CharField(max_length=500, blank=True)
+    proof_content_type = models.CharField(max_length=100, blank=True)
+    proof_size = models.PositiveIntegerField(null=True, blank=True)
+    proof_sha256 = models.CharField(max_length=64, blank=True)
+    status = models.CharField(
+        max_length=16,
+        choices=Status.choices,
+        default=Status.SUBMITTED,
+    )
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="reviewed_payment_reports",
+        null=True,
+        blank=True,
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    review_note = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("created_at", "id")
+        constraints = [
+            models.UniqueConstraint(
+                fields=("period",),
+                condition=models.Q(status="submitted"),
+                name="unique_submitted_payment_report_per_period",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(
+                        status="submitted",
+                        reviewed_by__isnull=True,
+                        reviewed_at__isnull=True,
+                        review_note="",
+                    )
+                    | models.Q(
+                        status__in=("confirmed", "returned"),
+                        reviewed_by__isnull=False,
+                        reviewed_at__isnull=False,
+                    )
+                ),
+                name="payment_report_review_metadata_matches_status",
+            ),
+        ]
