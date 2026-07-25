@@ -8,6 +8,7 @@ dependencies = [
   "dj-database-url>=2.2,<3",
   "django-storages>=1.14,<2",
   "httpx>=0.28,<0.29",
+  "pillow>=12,<13",
   "psycopg[binary]>=3.2,<4",
   "weasyprint>=66,<67",
   "celery>=5.5,<6",

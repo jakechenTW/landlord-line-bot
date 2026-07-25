@@ -134,3 +134,81 @@ class MaintenanceStatusEvent(models.Model):
 
     def delete(self, *args, **kwargs):
         raise ValidationError("Maintenance status history is immutable.")
+
+
+class MaintenanceAppendOnlyQuerySet(models.QuerySet):
+    def update(self, **kwargs):
+        raise ValidationError("Maintenance history is append-only.")
+
+    def bulk_update(self, objs, fields, batch_size=None):
+        raise ValidationError("Maintenance history is append-only.")
+
+    def delete(self):
+        raise ValidationError("Maintenance history is append-only.")
+
+
+class MaintenanceComment(models.Model):
+    BODY_MAX_LENGTH = 2000
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    request = models.ForeignKey(
+        MaintenanceRequest,
+        on_delete=models.PROTECT,
+        related_name="comments",
+    )
+    author = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="maintenance_comments",
+    )
+    body = models.TextField(max_length=BODY_MAX_LENGTH)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    objects = MaintenanceAppendOnlyQuerySet.as_manager()
+
+    class Meta:
+        base_manager_name = "objects"
+        default_manager_name = "objects"
+        ordering = ("created_at", "id")
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            raise ValidationError("Maintenance history is append-only.")
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError("Maintenance history is append-only.")
+
+
+class MaintenanceAttachment(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    request = models.ForeignKey(
+        MaintenanceRequest,
+        on_delete=models.PROTECT,
+        related_name="attachments",
+    )
+    uploaded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="maintenance_attachments",
+    )
+    storage_key = models.CharField(max_length=500, unique=True)
+    content_type = models.CharField(max_length=100)
+    size = models.PositiveIntegerField()
+    sha256 = models.CharField(max_length=64)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    objects = MaintenanceAppendOnlyQuerySet.as_manager()
+
+    class Meta:
+        base_manager_name = "objects"
+        default_manager_name = "objects"
+        ordering = ("created_at", "id")
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            raise ValidationError("Maintenance history is append-only.")
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError("Maintenance history is append-only.")
