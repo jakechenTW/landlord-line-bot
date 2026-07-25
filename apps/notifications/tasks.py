@@ -6,7 +6,12 @@ from uuid import NAMESPACE_URL, uuid5
 from celery import shared_task
 from django.utils import timezone
 
-from apps.linebot.client import PermanentLineError, TemporaryLineError, push_message
+from apps.linebot.client import (
+    PermanentLineError,
+    TemporaryLineError,
+    push_message,
+    require_line_delivery_configuration,
+)
 from apps.notifications.models import NotificationDelivery
 from apps.notifications.services.outbox import claim_pending
 
@@ -88,6 +93,9 @@ def deliver_notification(delivery_id):
 
     try:
         messages = build_delivery_messages(delivery)
+        if not delivery.recipient.line_subject:
+            raise PermanentLineError("invalid_recipient")
+        require_line_delivery_configuration()
         now = timezone.now()
         if delivery.first_attempted_at is None:
             if not _persist_first_attempt(delivery, now=now):

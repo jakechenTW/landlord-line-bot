@@ -26,6 +26,14 @@ class PermanentLineError(LineDeliveryError):
     """The request must not be retried."""
 
 
+def require_line_delivery_configuration() -> str:
+    """Return the access token without changing delivery state."""
+    access_token = settings.LINE_CHANNEL_ACCESS_TOKEN
+    if not access_token:
+        raise LineConfigurationError("missing_access_token")
+    return access_token
+
+
 def _validate_retry_key(retry_key):
     try:
         parsed = UUID(retry_key)
@@ -43,9 +51,7 @@ def push_message(*, line_subject: str, messages: list[dict], retry_key: str) -> 
         raise PermanentLineError("invalid_message_count")
     _validate_retry_key(retry_key)
 
-    access_token = settings.LINE_CHANNEL_ACCESS_TOKEN
-    if not access_token:
-        raise LineConfigurationError("missing_access_token")
+    access_token = require_line_delivery_configuration()
 
     try:
         response = httpx.post(

@@ -31,7 +31,8 @@ def recipient(django_user_model):
 
 
 @pytest.fixture
-def delivery(recipient):
+def delivery(recipient, settings):
+    settings.LINE_CHANNEL_ACCESS_TOKEN = "configured-access-token"
     item = enqueue_notification(
         unique_key="payment:report-1:reported:recipient",
         recipient=recipient,
@@ -297,14 +298,9 @@ def test_first_send_does_not_call_line_when_claim_is_lost_during_start_cas(
 
 @pytest.mark.django_db
 def test_missing_line_configuration_leaves_claim_for_stale_reclaim(
-    delivery, monkeypatch
+    delivery, settings
 ):
-    monkeypatch.setattr(
-        "apps.notifications.tasks.push_message",
-        lambda **_kwargs: (_ for _ in ()).throw(
-            LineConfigurationError("missing_access_token")
-        ),
-    )
+    settings.LINE_CHANNEL_ACCESS_TOKEN = ""
 
     with pytest.raises(LineConfigurationError):
         deliver_notification(delivery.id)
@@ -313,10 +309,98 @@ def test_missing_line_configuration_leaves_claim_for_stale_reclaim(
     assert delivery.status == NotificationDelivery.Status.PROCESSING
     assert delivery.attempts == 0
     assert delivery.claimed_at is not None
+    assert delivery.first_attempted_at is None
 
 
 @pytest.mark.django_db
-def test_batch_counts_configuration_error_and_continues(recipient, monkeypatch):
+def test_local_recipient_validation_precedes_configuration_preflight(
+    delivery, settings, monkeypatch
+):
+    delivery.recipient.line_subject = ""
+    delivery.recipient.save(update_fields=["line_subject"])
+    settings.LINE_CHANNEL_ACCESS_TOKEN = ""
+    monkeypatch.setattr(
+        "apps.notifications.tasks.require_line_delivery_configuration",
+        lambda: pytest.fail("invalid recipient must be rejected before configuration"),
+    )
+
+    assert deliver_notification(delivery.id) == "permanent_line_error"
+
+    delivery.refresh_from_db()
+    assert delivery.status == NotificationDelivery.Status.FAILED
+    assert delivery.attempts == 1
+    assert delivery.first_attempted_at is None
+
+
+@pytest.mark.django_db
+def test_configuration_outage_does_not_start_retry_window(
+    delivery, settings, monkeypatch
+):
+    outage_started_at = timezone.now()
+    current_time = outage_started_at
+    settings.LINE_CHANNEL_ACCESS_TOKEN = ""
+    monkeypatch.setattr(
+        "apps.notifications.tasks.timezone.now", lambda: current_time
+    )
+    monkeypatch.setattr(
+        "apps.notifications.tasks._persist_first_attempt",
+        lambda *_args, **_kwargs: pytest.fail(
+            "configuration must be validated before first-attempt CAS"
+        ),
+    )
+
+    with pytest.raises(LineConfigurationError):
+        deliver_notification(delivery.id)
+    current_time = outage_started_at + timedelta(hours=30)
+    with pytest.raises(LineConfigurationError):
+        deliver_notification(delivery.id)
+
+    delivery.refresh_from_db()
+    assert delivery.first_attempted_at is None
+    assert delivery.attempts == 0
+    assert delivery.status == NotificationDelivery.Status.PROCESSING
+    assert delivery.claimed_at is not None
+
+
+@pytest.mark.django_db
+def test_send_after_long_configuration_outage_starts_fresh_window(
+    delivery, settings, monkeypatch
+):
+    outage_started_at = timezone.now()
+    settings.LINE_CHANNEL_ACCESS_TOKEN = ""
+    monkeypatch.setattr(
+        "apps.notifications.tasks.timezone.now", lambda: outage_started_at
+    )
+    with pytest.raises(LineConfigurationError):
+        deliver_notification(delivery.id)
+
+    restored_at = outage_started_at + timedelta(hours=30)
+    settings.LINE_CHANNEL_ACCESS_TOKEN = "restored-token"
+    monkeypatch.setattr("apps.notifications.tasks.timezone.now", lambda: restored_at)
+    calls = []
+
+    def push(**kwargs):
+        persisted = NotificationDelivery.objects.get(pk=delivery.pk)
+        calls.append((kwargs, persisted.first_attempted_at))
+
+    monkeypatch.setattr(
+        "apps.notifications.tasks.push_message", push
+    )
+
+    assert deliver_notification(delivery.id) == "sent"
+
+    delivery.refresh_from_db()
+    assert delivery.first_attempted_at == restored_at
+    assert delivery.attempts == 1
+    assert len(calls) == 1
+    assert calls[0][1] == restored_at
+
+
+@pytest.mark.django_db
+def test_batch_counts_configuration_error_and_continues(
+    recipient, settings, monkeypatch
+):
+    settings.LINE_CHANNEL_ACCESS_TOKEN = "configured-access-token"
     now = timezone.now()
     first = enqueue_notification(
         unique_key="configuration-error-first",
@@ -334,13 +418,18 @@ def test_batch_counts_configuration_error_and_continues(recipient, monkeypatch):
     )
     calls = 0
 
-    def push(**_kwargs):
+    def require_configuration():
         nonlocal calls
         calls += 1
         if calls == 1:
             raise LineConfigurationError("missing_access_token")
+        return "configured-access-token"
 
-    monkeypatch.setattr("apps.notifications.tasks.push_message", push)
+    monkeypatch.setattr(
+        "apps.notifications.tasks.require_line_delivery_configuration",
+        require_configuration,
+    )
+    monkeypatch.setattr("apps.notifications.tasks.push_message", lambda **_kwargs: None)
 
     assert deliver_pending_notifications(limit=10) == {
         "claimed": 2,
@@ -456,8 +545,9 @@ def test_unexpected_worker_crash_leaves_processing_for_stale_reclaim(
 
 @pytest.mark.django_db
 def test_batch_claims_via_outbox_and_continues_after_unexpected_error(
-    recipient, monkeypatch
+    recipient, settings, monkeypatch
 ):
+    settings.LINE_CHANNEL_ACCESS_TOKEN = "configured-access-token"
     now = timezone.now()
     first = enqueue_notification(
         unique_key="batch-first",

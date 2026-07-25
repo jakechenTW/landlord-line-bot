@@ -182,3 +182,30 @@ git diff --check
 
 The two skips remain the existing PostgreSQL-only outbox concurrency tests
 under SQLite test settings. No new dependency or lockfile change was needed.
+
+## Retry-window ordering follow-up
+
+A P1 re-review found that the first-attempt CAS happened before the access-token
+check inside `push_message`. A configuration outage could therefore age an
+unsent retry key past 24 hours. The follow-up fix adds a side-effect-free
+`require_line_delivery_configuration()` preflight. The worker now performs
+local permanent event and recipient validation, validates configuration, and
+only then CAS-persists `first_attempted_at` immediately before calling the
+client. `push_message` repeats the configuration check as defense-in-depth and
+uses the returned token.
+
+RED evidence:
+
+```text
+3 failed, 28 passed
+# Missing token persisted first_attempted_at, CAS ran before configuration,
+# and a send after a 30-hour outage was incorrectly retry_window_expired.
+
+1 failed
+# Blank local recipient reached configuration preflight before permanent validation.
+```
+
+The added tests prove repeated calls throughout a configuration outage retain
+the processing claim, consume no attempts, and leave `first_attempted_at` null.
+After restoring the token beyond 24 hours, the first actual send starts a fresh
+window and succeeds. Existing claim-loss CAS behavior remains covered.
