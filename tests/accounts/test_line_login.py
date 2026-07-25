@@ -92,6 +92,29 @@ def test_line_login_uses_verified_subject(client):
 
 
 @respx.mock
+def test_line_login_schedules_rich_menu_assignment(client, monkeypatch):
+    scheduled = []
+    monkeypatch.setattr(
+        "apps.accounts.views.schedule_rich_menu_assignment",
+        lambda **kwargs: scheduled.append(kwargs),
+    )
+    respx.post("https://api.line.me/oauth2/v2.1/verify").respond(
+        200,
+        json={"sub": "U123", "name": "王小明"},
+    )
+
+    response = client.post(
+        "/api/auth/line",
+        data={"id_token": "valid-token"},
+        content_type="application/json",
+    )
+
+    user = get_user_model().objects.get(line_subject="U123")
+    assert response.status_code == 200
+    assert scheduled == [{"user": user}]
+
+
+@respx.mock
 def test_line_login_rejects_inactive_user_without_creating_a_session(client):
     user = get_user_model().objects.create_user(
         line_subject="U123",

@@ -6,6 +6,7 @@ from django.views.decorators.http import require_POST
 
 from apps.accounts.models import User
 from apps.accounts.services.line_identity import InvalidLineToken, verify_line_id_token
+from apps.accounts.services.rich_menu_assignment import schedule_rich_menu_assignment
 
 
 @require_POST
@@ -39,4 +40,5 @@ def line_login(request: HttpRequest) -> JsonResponse:
         return JsonResponse({"detail": "Account access is unavailable."}, status=403)
 
     login(request, user)
+    schedule_rich_menu_assignment(user=user)
     return JsonResponse({"user_id": str(user.id)})

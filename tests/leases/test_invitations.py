@@ -44,6 +44,29 @@ def test_invitation_is_single_use(landlord, tenant, another_user, lease):
         accept_invitation(credential=issued.link_token, user=another_user)
 
 
+def test_acceptance_schedules_rich_menu_assignment_after_commit(
+    landlord,
+    tenant,
+    lease,
+    django_capture_on_commit_callbacks,
+    monkeypatch,
+):
+    issued = issue_invitation(lease=lease, actor=landlord, ttl=timedelta(hours=24))
+    queued = []
+    monkeypatch.setattr(
+        "apps.accounts.tasks.sync_rich_menu_for_user.delay",
+        lambda user_id: queued.append(user_id),
+    )
+
+    with django_capture_on_commit_callbacks(execute=False) as callbacks:
+        accept_invitation(credential=issued.link_token, user=tenant)
+        assert queued == []
+
+    assert len(callbacks) == 1
+    callbacks[0]()
+    assert queued == [str(tenant.id)]
+
+
 def test_revoked_invitation_cannot_be_accepted(landlord, tenant, lease):
     issued = issue_invitation(lease=lease, actor=landlord, ttl=timedelta(hours=24))
 

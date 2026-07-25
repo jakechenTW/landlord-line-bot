@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 
+from apps.accounts.services.rich_menu_assignment import schedule_rich_menu_assignment
 from apps.audit.services import record_event
 from apps.leases.authorization import require_lease_role
 from apps.leases.models import Invitation, InvitationAttemptBucket, LeaseMember
@@ -181,4 +182,5 @@ def accept_invitation(*, credential: str, user) -> LeaseMember:
         target=invitation.lease,
         after={"member_id": str(member.id)},
     )
+    schedule_rich_menu_assignment(user=user)
     return member
