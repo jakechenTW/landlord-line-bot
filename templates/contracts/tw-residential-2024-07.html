@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="utf-8">
+    <meta name="generator" content="landlord-line-bot">
+    <meta name="contract-template-version" content="{{ template_version }}">
+    <title>住宅租賃契約可填列版本</title>
+    <style>
+      @page { size: A4; margin: 18mm; }
+      body {
+        color: #1f2937;
+        font-family: "Noto Sans CJK TC", "Noto Sans TC", sans-serif;
+        font-size: 12pt;
+        line-height: 1.7;
+      }
+      h1 { font-size: 20pt; text-align: center; }
+      h2 { border-bottom: 1px solid #9ca3af; font-size: 14pt; margin-top: 1.5em; }
+      .notice {
+        background: #fff7ed;
+        border: 1px solid #fdba74;
+        padding: 12px;
+      }
+      .field { border-bottom: 1px solid #374151; padding: 0 4px; }
+      .source { font-size: 9pt; overflow-wrap: anywhere; }
+      .signature { margin-top: 36px; }
+    </style>
+  </head>
+  <body>
+    <h1>住宅租賃契約可填列版本</h1>
+
+    <div class="notice">
+      <strong>重要說明：</strong>
+      本文件是依下列鎖定官方來源製作的基本資料可填列版本，
+      並非官方契約全文的替代品。請先查閱官方契約全文及應記載、不得記載事項。
+      本服務不提供電子簽署；文件須列印後由雙方在線下簽署。
+      本服務提供的內容不構成法律意見，如有疑義請諮詢合格專業人士。
+    </div>
+
+    <h2>契約當事人與租賃標的</h2>
+    <p>出租人：<span class="field">{{ landlord_name }}</span></p>
+    <p>承租人：<span class="field">{{ tenant_name }}</span></p>
+    <p>租賃標的：<span class="field">{{ property_description }}</span></p>
+    <p>租賃期間：{{ lease.starts_on }} 至 {{ lease.ends_on }}</p>
+    <p>每月租金：新臺幣 {{ lease.monthly_rent }} 元</p>
+    <p>押金：新臺幣 {{ lease.deposit }} 元</p>
+
+    <h2>簽署確認</h2>
+    <p>
+      雙方應依官方住宅租賃契約範本確認完整條款、附件與現況點交內容後，
+      再於紙本文件上簽署。
+    </p>
+    <p class="signature">出租人簽章：____________________　日期：____________________</p>
+    <p class="signature">承租人簽章：____________________　日期：____________________</p>
+
+    <hr>
+    <p>範本識別：{{ template_version }}</p>
+    <p class="source">
+      鎖定官方來源：
+      <a href="{{ official_source_url }}">{{ official_source_url }}</a>
+    </p>
+  </body>
+</html>

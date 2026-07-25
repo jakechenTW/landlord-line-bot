@@ -46,9 +46,27 @@ def _storage_key(*, lease: Lease) -> str:
 
 
 @transaction.atomic
-def add_lease_document(*, lease, actor, file, kind, source) -> LeaseDocument:
+def add_lease_document(
+    *,
+    lease,
+    actor,
+    file,
+    kind,
+    source,
+    template_version: str = "",
+) -> LeaseDocument:
     _validate_choice(value=kind, choices=LeaseDocument.Kind, field_name="kind")
     _validate_choice(value=source, choices=LeaseDocument.Source, field_name="source")
+    if source == LeaseDocument.Source.GENERATED:
+        if not isinstance(template_version, str) or not template_version.strip():
+            raise ValidationError(
+                {"template_version": "Generated documents require a template version."}
+            )
+        template_version = template_version.strip()
+    elif template_version:
+        raise ValidationError(
+            {"template_version": "Uploaded documents cannot have a template version."}
+        )
     content, content_type = _validated_file_bytes(file=file)
 
     locked_lease = Lease.objects.select_for_update().get(pk=lease.pk)
@@ -77,6 +95,7 @@ def add_lease_document(*, lease, actor, file, kind, source) -> LeaseDocument:
             content_type=stored.content_type,
             size=stored.size,
             sha256=stored.sha256,
+            template_version=template_version,
             created_by=actor,
         )
         record_event(
