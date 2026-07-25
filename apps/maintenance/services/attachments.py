@@ -193,23 +193,41 @@ def _storage_key(request):
     )
 
 
+def _authorize_attachment_change(*, request, actor):
+    require_current_request_member(request=request, actor=actor)
+    require_mutable_request(request)
+
+
+def _best_effort_delete(key):
+    try:
+        delete_private_file(key=key)
+    except Exception:
+        pass
+
+
 def add_attachment(*, request, actor, file):
+    authorized_request = persisted_request(request)
+    _authorize_attachment_change(request=authorized_request, actor=actor)
     content, content_type = _validated_image(file)
-    stored = None
+    storage_key = _storage_key(authorized_request)
+    try:
+        store_private_file(
+            key=storage_key,
+            content=BytesIO(content),
+            content_type=content_type,
+        )
+    except Exception:
+        _best_effort_delete(storage_key)
+        raise
+
     try:
         with transaction.atomic():
             locked = locked_persisted_request(request)
-            require_current_request_member(request=locked, actor=actor)
-            require_mutable_request(locked)
-            stored = store_private_file(
-                key=_storage_key(locked),
-                content=BytesIO(content),
-                content_type=content_type,
-            )
+            _authorize_attachment_change(request=locked, actor=actor)
             attachment = MaintenanceAttachment.objects.create(
                 request=locked,
                 uploaded_by=actor,
-                storage_key=stored.key,
+                storage_key=storage_key,
                 content_type=content_type,
                 size=len(content),
                 sha256=hashlib.sha256(content).hexdigest(),
@@ -227,11 +245,7 @@ def add_attachment(*, request, actor, file):
             )
         return attachment
     except Exception:
-        if stored is not None:
-            try:
-                delete_private_file(key=stored.key)
-            except Exception:
-                pass
+        _best_effort_delete(storage_key)
         raise
 
 

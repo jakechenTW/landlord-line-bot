@@ -5,6 +5,7 @@ from unittest.mock import Mock
 import pytest
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import connection
 from django.db.models.deletion import ProtectedError
 from django.utils import timezone
 from PIL import Image
@@ -166,6 +167,11 @@ def test_attachment_metadata_comes_from_validated_bytes_not_storage_response(
     assert attachment.content_type == "image/png"
     assert attachment.size == len(content)
     assert attachment.sha256 == hashlib.sha256(content).hexdigest()
+    assert attachment.storage_key != "leases/example/opaque"
+    assert attachment.storage_key.startswith(
+        f"leases/{maintenance_request.lease_id}/maintenance/"
+        f"{maintenance_request.id}/attachments/"
+    )
 
 
 def test_attachment_does_not_change_request_status_or_history(
@@ -195,16 +201,23 @@ def test_attachment_does_not_change_request_status_or_history(
 def test_non_active_member_cannot_upload_and_storage_is_not_called(
     maintenance_request, maintenance_users, actor_name, monkeypatch
 ):
+    file = Mock()
+    file.read.side_effect = AssertionError("unauthorized file must not be read")
     store = Mock()
     monkeypatch.setattr(attachment_services, "store_private_file", store)
+    open_image = Mock(side_effect=AssertionError("Pillow must not inspect the file"))
+    monkeypatch.setattr(attachment_services.Image, "open", open_image)
 
     with pytest.raises(PermissionDenied):
         add_attachment(
             request=maintenance_request,
             actor=maintenance_users[actor_name],
-            file=uploaded_image("PNG"),
+            file=file,
         )
 
+    file.seek.assert_not_called()
+    file.read.assert_not_called()
+    open_image.assert_not_called()
     store.assert_not_called()
     assert MaintenanceAttachment.objects.count() == 0
 
@@ -252,17 +265,78 @@ def test_ended_or_cancelled_lease_rejects_upload_before_storage(
     monkeypatch,
 ):
     Lease.objects.filter(pk=maintenance_request.lease_id).update(status=lease_status)
+    file = Mock()
+    file.read.side_effect = AssertionError("read-only lease file must not be read")
     store = Mock()
     monkeypatch.setattr(attachment_services, "store_private_file", store)
+    open_image = Mock(side_effect=AssertionError("Pillow must not inspect the file"))
+    monkeypatch.setattr(attachment_services.Image, "open", open_image)
 
     with pytest.raises(ValidationError, match="active lease"):
         add_attachment(
             request=maintenance_request,
             actor=maintenance_users["landlord"],
-            file=uploaded_image("PNG"),
+            file=file,
         )
 
+    file.seek.assert_not_called()
+    file.read.assert_not_called()
+    open_image.assert_not_called()
     store.assert_not_called()
+
+
+def test_image_validation_and_storage_run_before_final_lock_and_outside_service_atomic(
+    maintenance_request, maintenance_users, monkeypatch
+):
+    content = image_bytes("PNG")
+    baseline_atomic_depth = len(connection.atomic_blocks)
+    final_lock_started = False
+    original_locked_request = attachment_services.locked_persisted_request
+    original_image_open = attachment_services.Image.open
+
+    class ObservedFile(BytesIO):
+        def read(self, size=-1):
+            assert len(connection.atomic_blocks) == baseline_atomic_depth
+            assert not final_lock_started
+            return super().read(size)
+
+    def observed_image_open(*args, **kwargs):
+        assert len(connection.atomic_blocks) == baseline_atomic_depth
+        assert not final_lock_started
+        return original_image_open(*args, **kwargs)
+
+    def observed_store(*, key, content, content_type):
+        assert len(connection.atomic_blocks) == baseline_atomic_depth
+        assert not final_lock_started
+        body = content.read()
+        return StoredObject(
+            key=key,
+            size=len(body),
+            content_type=content_type,
+            sha256=hashlib.sha256(body).hexdigest(),
+        )
+
+    def observed_final_lock(request):
+        nonlocal final_lock_started
+        final_lock_started = True
+        return original_locked_request(request)
+
+    monkeypatch.setattr(attachment_services.Image, "open", observed_image_open)
+    monkeypatch.setattr(attachment_services, "store_private_file", observed_store)
+    monkeypatch.setattr(
+        attachment_services,
+        "locked_persisted_request",
+        observed_final_lock,
+    )
+
+    attachment = add_attachment(
+        request=maintenance_request,
+        actor=maintenance_users["tenant"],
+        file=ObservedFile(content),
+    )
+
+    assert final_lock_started
+    assert attachment.size == len(content)
 
 
 @pytest.mark.parametrize(
@@ -489,13 +563,23 @@ def test_attachment_metadata_failure_deletes_stored_blob(
     maintenance_request, maintenance_users, monkeypatch
 ):
     content = image_bytes("PNG")
-    stored = StoredObject(
-        key="leases/example/random",
-        size=len(content),
-        content_type="image/png",
-        sha256=hashlib.sha256(content).hexdigest(),
+    requested_keys = []
+
+    def store_with_untrusted_key(*, key, content, content_type):
+        requested_keys.append(key)
+        body = content.read()
+        return StoredObject(
+            key="leases/adapter/untrusted",
+            size=len(body),
+            content_type=content_type,
+            sha256=hashlib.sha256(body).hexdigest(),
+        )
+
+    monkeypatch.setattr(
+        attachment_services,
+        "store_private_file",
+        store_with_untrusted_key,
     )
-    monkeypatch.setattr(attachment_services, "store_private_file", Mock(return_value=stored))
     delete = Mock()
     monkeypatch.setattr(attachment_services, "delete_private_file", delete)
     monkeypatch.setattr(
@@ -511,7 +595,7 @@ def test_attachment_metadata_failure_deletes_stored_blob(
             file=uploaded_image("PNG", content=content),
         )
 
-    delete.assert_called_once_with(key=stored.key)
+    delete.assert_called_once_with(key=requested_keys[0])
     assert MaintenanceAttachment.objects.count() == 0
 
 
@@ -519,13 +603,23 @@ def test_attachment_audit_failure_rolls_back_metadata_and_deletes_blob(
     maintenance_request, maintenance_users, monkeypatch
 ):
     content = image_bytes("PNG")
-    stored = StoredObject(
-        key="leases/example/random",
-        size=len(content),
-        content_type="image/png",
-        sha256=hashlib.sha256(content).hexdigest(),
+    requested_keys = []
+
+    def store_with_untrusted_key(*, key, content, content_type):
+        requested_keys.append(key)
+        body = content.read()
+        return StoredObject(
+            key="leases/attacker/other-object",
+            size=len(body),
+            content_type=content_type,
+            sha256=hashlib.sha256(body).hexdigest(),
+        )
+
+    monkeypatch.setattr(
+        attachment_services,
+        "store_private_file",
+        store_with_untrusted_key,
     )
-    monkeypatch.setattr(attachment_services, "store_private_file", Mock(return_value=stored))
     delete = Mock(side_effect=RuntimeError("cleanup unavailable"))
     monkeypatch.setattr(attachment_services, "delete_private_file", delete)
     monkeypatch.setattr(
@@ -541,8 +635,84 @@ def test_attachment_audit_failure_rolls_back_metadata_and_deletes_blob(
             file=uploaded_image("PNG", content=content),
         )
 
-    delete.assert_called_once_with(key=stored.key)
+    delete.assert_called_once_with(key=requested_keys[0])
     assert MaintenanceAttachment.objects.count() == 0
+
+
+def test_ambiguous_storage_failure_cleans_local_key_without_masking_error(
+    maintenance_request, maintenance_users, monkeypatch
+):
+    requested_keys = []
+
+    def write_then_raise(*, key, content, content_type):
+        requested_keys.append(key)
+        content.read()
+        raise RuntimeError("upload result unknown")
+
+    monkeypatch.setattr(
+        attachment_services,
+        "store_private_file",
+        write_then_raise,
+    )
+    delete = Mock(side_effect=RuntimeError("cleanup unavailable"))
+    monkeypatch.setattr(attachment_services, "delete_private_file", delete)
+
+    with pytest.raises(RuntimeError, match="upload result unknown"):
+        add_attachment(
+            request=maintenance_request,
+            actor=maintenance_users["tenant"],
+            file=uploaded_image("PNG"),
+        )
+
+    delete.assert_called_once_with(key=requested_keys[0])
+    assert MaintenanceAttachment.objects.count() == 0
+
+
+@pytest.mark.parametrize("change", ["remove_member", "end_lease"])
+def test_authorization_change_after_upload_rechecks_and_deletes_local_object(
+    maintenance_request, maintenance_users, monkeypatch, change
+):
+    requested_keys = []
+
+    def store_then_change_authorization(*, key, content, content_type):
+        requested_keys.append(key)
+        body = content.read()
+        if change == "remove_member":
+            LeaseMember.objects.filter(
+                lease=maintenance_request.lease,
+                user=maintenance_users["tenant"],
+            ).update(removed_at=timezone.now())
+        else:
+            Lease.objects.filter(pk=maintenance_request.lease_id).update(
+                status=Lease.Status.ENDED
+            )
+        return StoredObject(
+            key="leases/adapter/untrusted",
+            size=len(body),
+            content_type=content_type,
+            sha256=hashlib.sha256(body).hexdigest(),
+        )
+
+    monkeypatch.setattr(
+        attachment_services,
+        "store_private_file",
+        store_then_change_authorization,
+    )
+    delete = Mock()
+    monkeypatch.setattr(attachment_services, "delete_private_file", delete)
+    baseline_audits = AuditEvent.objects.count()
+
+    expected_error = PermissionDenied if change == "remove_member" else ValidationError
+    with pytest.raises(expected_error):
+        add_attachment(
+            request=maintenance_request,
+            actor=maintenance_users["tenant"],
+            file=uploaded_image("PNG"),
+        )
+
+    delete.assert_called_once_with(key=requested_keys[0])
+    assert MaintenanceAttachment.objects.count() == 0
+    assert AuditEvent.objects.count() == baseline_audits
 
 
 @pytest.mark.parametrize("manager_name", ["objects", "_default_manager", "_base_manager"])
