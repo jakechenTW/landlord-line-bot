@@ -14,6 +14,8 @@
 - Releases run only for pushed tags matching `v*.*.*` and reject tags that are not valid `vMAJOR.MINOR.PATCH` or `vMAJOR.MINOR.PATCH-prerelease`.
 - CI uses only `contents: read`; only the image job receives `packages: write`, and only the GitHub Release job receives `contents: write`.
 - Python dependency installation uses `uv sync --frozen` with Python 3.13 and uv 0.9.17.
+- CI installs Chromium and its hosted-runner system dependencies with
+  `uv run playwright install --with-deps chromium` before running pytest.
 - Frontend dependency installation uses `npm ci` with Node.js 24.
 - Stable releases publish exact, major/minor, major, full-SHA, and `latest` tags.
 - Prereleases publish only exact and full-SHA tags and create a prerelease GitHub Release.
@@ -100,6 +102,7 @@ def test_ci_runs_all_language_and_container_checks():
 
     python_commands = job_commands(jobs["python"])
     assert "uv sync --frozen" in python_commands
+    assert "uv run playwright install --with-deps chromium" in python_commands
     assert "uv run ruff check ." in python_commands
     assert "uv run mypy apps" in python_commands
     assert "uv run mypy ." not in python_commands
@@ -168,6 +171,7 @@ jobs:
           version: "0.9.17"
           enable-cache: true
       - run: uv sync --frozen
+      - run: uv run playwright install --with-deps chromium
       - run: uv run ruff check .
       - run: uv run mypy apps
       - run: uv run pytest

@@ -35,13 +35,14 @@ by the repository:
 
 The quality gate runs:
 
-1. `uv run ruff check .`
-2. `uv run mypy apps`
-3. `uv run pytest`
-4. `npm test`
-5. `npm run typecheck`
-6. `npm run build`
-7. A Docker BuildKit build of the production `Dockerfile` without pushing.
+1. `uv run playwright install --with-deps chromium`
+2. `uv run ruff check .`
+3. `uv run mypy apps`
+4. `uv run pytest`
+5. `npm test`
+6. `npm run typecheck`
+7. `npm run build`
+8. A Docker BuildKit build of the production `Dockerfile` without pushing.
 
 Python and Node work are separate jobs so failures are easy to identify and
 independent checks can run concurrently. The Docker build depends on both
