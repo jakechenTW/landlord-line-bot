@@ -1,7 +1,7 @@
 """Durable, per-role ownership and lease claims for LINE Rich Menus."""
 
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
 from django.db import transaction
@@ -11,6 +11,7 @@ from apps.linebot.models import RichMenuProvisioningSlot
 
 
 CLAIM_LEASE_DURATION = timedelta(minutes=2)
+UNSET = object()
 
 
 @dataclass(frozen=True)
@@ -23,6 +24,8 @@ class ProvisioningClaim:
     state: str
     rich_menu_id: str
     create_attempts: int
+    create_retry_after: datetime | None
+    reconcile_after: datetime | None
 
 
 @transaction.atomic
@@ -57,6 +60,8 @@ def acquire_provisioning_claim(
         state=slot.state,
         rich_menu_id=slot.rich_menu_id,
         create_attempts=slot.create_attempts,
+        create_retry_after=slot.create_retry_after,
+        reconcile_after=slot.reconcile_after,
     )
 
 
@@ -66,6 +71,8 @@ def update_claimed_slot(
     state=None,
     rich_menu_id=None,
     create_attempts=None,
+    create_retry_after=UNSET,
+    reconcile_after=UNSET,
     last_error=None,
     release=False,
 ) -> bool:
@@ -76,6 +83,10 @@ def update_claimed_slot(
         changes["rich_menu_id"] = rich_menu_id
     if create_attempts is not None:
         changes["create_attempts"] = create_attempts
+    if create_retry_after is not UNSET:
+        changes["create_retry_after"] = create_retry_after
+    if reconcile_after is not UNSET:
+        changes["reconcile_after"] = reconcile_after
     if last_error is not None:
         changes["last_error"] = last_error
     if release:
@@ -107,4 +118,27 @@ def renew_provisioning_claim(
             updated_at=timezone.now(),
         )
         == 1
+    )
+
+
+def get_ready_rich_menu_id(
+    *,
+    role: str,
+    version: int,
+    observed_alias: str | None,
+    now=None,
+) -> str | None:
+    if observed_alias is None:
+        return None
+    checked_at = timezone.now() if now is None else now
+    return (
+        RichMenuProvisioningSlot.objects.filter(
+            role=role,
+            version=version,
+            state=RichMenuProvisioningSlot.State.READY,
+            rich_menu_id=observed_alias,
+            reconcile_after__gt=checked_at,
+        )
+        .values_list("rich_menu_id", flat=True)
+        .first()
     )

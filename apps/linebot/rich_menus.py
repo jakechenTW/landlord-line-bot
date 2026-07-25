@@ -3,12 +3,14 @@
 import json
 import time
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import quote, urlsplit
 
 import httpx
 from django.conf import settings
+from django.utils import timezone
 
 from apps.linebot.client import (
     LineConfigurationError,
@@ -19,7 +21,9 @@ from apps.linebot.client import (
 )
 from apps.linebot.models import RichMenuProvisioningSlot
 from apps.linebot.provisioning import (
+    UNSET,
     acquire_provisioning_claim,
+    get_ready_rich_menu_id,
     renew_provisioning_claim,
     update_claimed_slot,
 )
@@ -29,6 +33,8 @@ DATA_API_BASE = "https://api-data.line.me"
 REQUEST_TIMEOUT_SECONDS = 5.0
 RICH_MENU_VERSION = 1
 MAX_CREATE_ATTEMPTS = 3
+CREATE_RETRY_COOLDOWN = timedelta(minutes=15)
+RECONCILE_INTERVAL = timedelta(hours=6)
 CLAIM_WAIT_ATTEMPTS = 20
 CLAIM_WAIT_SECONDS = 0.05
 RICH_MENU_ALIASES = {
@@ -312,11 +318,19 @@ def _owned_menus(claim, menus):
     return [menu for menu in menus if menu.name == claim.managed_name]
 
 
-def _record_failure(claim, *, state, error, rich_menu_id=None):
+def _record_failure(
+    claim,
+    *,
+    state,
+    error,
+    rich_menu_id=None,
+    create_retry_after=UNSET,
+):
     update_claimed_slot(
         claim,
         state=state,
         rich_menu_id=rich_menu_id,
+        create_retry_after=create_retry_after,
         last_error=_error_code(error),
         release=True,
     )
@@ -328,11 +342,9 @@ def _cleanup_owned_menus(
     winner,
     final_state=RichMenuProvisioningSlot.State.READY,
 ):
-    recorded_winner = claim.rich_menu_id if claim.rich_menu_id == winner else ""
+    recorded_winner = winner or ""
     try:
         owned = _owned_menus(claim, list_rich_menus())
-        owned_ids = {menu.rich_menu_id for menu in owned}
-        recorded_winner = winner if winner in owned_ids else ""
         for menu in owned:
             if menu.rich_menu_id == winner:
                 continue
@@ -350,13 +362,20 @@ def _cleanup_owned_menus(
         claim,
         state=final_state,
         rich_menu_id=recorded_winner,
+        create_attempts=0,
+        create_retry_after=None,
+        reconcile_after=(
+            timezone.now() + RECONCILE_INTERVAL
+            if final_state == RichMenuProvisioningSlot.State.READY
+            else None
+        ),
         last_error="",
         release=True,
     )
     return winner
 
 
-def _acquire_or_wait_for_winner(spec):
+def _acquire_or_wait_for_winner(spec, observed_winner):
     for attempt in range(CLAIM_WAIT_ATTEMPTS):
         claim = acquire_provisioning_claim(
             role=spec.role,
@@ -364,6 +383,8 @@ def _acquire_or_wait_for_winner(spec):
         )
         if claim is not None:
             return claim, None
+        if observed_winner is not None:
+            return None, observed_winner
         winner = get_rich_menu_alias(spec.alias)
         if winner is not None:
             return None, winner
@@ -383,16 +404,31 @@ def _recover_owned_candidate(claim):
 
 
 def _create_owned_candidate(spec, claim):
-    if claim.create_attempts >= MAX_CREATE_ATTEMPTS:
-        error = TemporaryLineError("create_attempt_limit")
-        _record_failure(
+    create_attempts = claim.create_attempts
+    if create_attempts >= MAX_CREATE_ATTEMPTS:
+        now = timezone.now()
+        retry_after = claim.create_retry_after
+        if retry_after is None:
+            retry_after = now + CREATE_RETRY_COOLDOWN
+        if now < retry_after:
+            error = TemporaryLineError("create_cooldown")
+            _record_failure(
+                claim,
+                state=RichMenuProvisioningSlot.State.UNKNOWN,
+                error=error,
+                create_retry_after=retry_after,
+            )
+            raise error
+        _store_claim(
             claim,
-            state=RichMenuProvisioningSlot.State.UNKNOWN,
-            error=error,
+            state=RichMenuProvisioningSlot.State.PENDING,
+            create_attempts=0,
+            create_retry_after=None,
+            last_error="",
         )
-        raise error
+        create_attempts = 0
 
-    attempts = claim.create_attempts + 1
+    attempts = create_attempts + 1
     _store_claim(
         claim,
         state=RichMenuProvisioningSlot.State.CREATING,
@@ -413,12 +449,23 @@ def _create_owned_candidate(spec, claim):
             )
             raise error
         if candidate is None:
+            is_ambiguous = isinstance(error, TemporaryLineError)
             state = (
                 RichMenuProvisioningSlot.State.UNKNOWN
-                if isinstance(error, TemporaryLineError)
+                if is_ambiguous
                 else RichMenuProvisioningSlot.State.PENDING
             )
-            _record_failure(claim, state=state, error=error)
+            retry_after = (
+                timezone.now() + CREATE_RETRY_COOLDOWN
+                if is_ambiguous and attempts >= MAX_CREATE_ATTEMPTS
+                else UNSET
+            )
+            _record_failure(
+                claim,
+                state=state,
+                error=error,
+                create_retry_after=retry_after,
+            )
             raise
     _store_claim(
         claim,
@@ -524,12 +571,35 @@ def _run_claimed_provisioning(spec, claim, observed_winner):
     return _cleanup_owned_menus(claim, winner=winner)
 
 
+def _claim_has_fresh_ready_winner(claim, observed_winner):
+    return (
+        observed_winner is not None
+        and claim.state == RichMenuProvisioningSlot.State.READY
+        and claim.rich_menu_id == observed_winner
+        and claim.reconcile_after is not None
+        and claim.reconcile_after > timezone.now()
+    )
+
+
 def _ensure_role_menu(spec):
     observed_winner = get_rich_menu_alias(spec.alias)
-    claim, concurrent_winner = _acquire_or_wait_for_winner(spec)
+    ready_winner = get_ready_rich_menu_id(
+        role=spec.role,
+        version=RICH_MENU_VERSION,
+        observed_alias=observed_winner,
+    )
+    if ready_winner is not None:
+        return ready_winner
+    claim, concurrent_winner = _acquire_or_wait_for_winner(
+        spec,
+        observed_winner,
+    )
     if concurrent_winner is not None:
         return concurrent_winner
     try:
+        if _claim_has_fresh_ready_winner(claim, observed_winner):
+            _store_claim(claim, release=True)
+            return observed_winner
         return _run_claimed_provisioning(spec, claim, observed_winner)
     except LineDeliveryError as error:
         update_claimed_slot(

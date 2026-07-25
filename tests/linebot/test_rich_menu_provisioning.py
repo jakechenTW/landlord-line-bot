@@ -21,6 +21,7 @@ from apps.linebot.rich_menus import (
     RichMenuSummary,
     _cleanup_owned_menus,
     _ensure_role_menu,
+    ensure_rich_menus,
 )
 
 
@@ -43,6 +44,8 @@ def test_slot_persists_unguessable_role_version_ownership():
     assert slot.claim_token is None
     assert slot.claimed_until is None
     assert slot.create_attempts == 0
+    assert slot.create_retry_after is None
+    assert slot.reconcile_after is None
 
 
 def test_slot_allows_only_one_durable_owner_per_role_and_version():
@@ -100,6 +103,33 @@ def test_stale_claim_can_be_recovered_without_old_worker_corrupting_state():
     slot = _slot_model().objects.get(role="tenant", version=1)
     assert slot.claim_token == replacement.claim_token
     assert slot.rich_menu_id == ""
+
+
+def test_stale_claim_cannot_reset_create_cooldown():
+    Slot = _slot_model()
+    now = timezone.now()
+    old = acquire_provisioning_claim(role="tenant", version=1, now=now)
+    assert old is not None
+    slot = Slot.objects.get(pk=old.slot_id)
+    slot.create_attempts = 3
+    slot.create_retry_after = now + CLAIM_LEASE_DURATION * 2
+    slot.save(update_fields=["create_attempts", "create_retry_after"])
+
+    replacement = acquire_provisioning_claim(
+        role="tenant",
+        version=1,
+        now=now + CLAIM_LEASE_DURATION,
+    )
+
+    assert replacement is not None
+    assert not update_claimed_slot(
+        old,
+        create_attempts=0,
+        create_retry_after=None,
+    )
+    slot.refresh_from_db()
+    assert slot.create_attempts == 3
+    assert slot.create_retry_after == now + CLAIM_LEASE_DURATION * 2
 
 
 def test_current_claim_can_be_renewed_but_a_stale_claim_cannot():
@@ -299,17 +329,19 @@ def test_unknown_create_response_recovers_exact_owned_candidate(
     assert uploaded == ["recovered-candidate"]
     assert slot.state == Slot.State.READY
     assert slot.rich_menu_id == "recovered-candidate"
-    assert slot.create_attempts == 1
+    assert slot.create_attempts == 0
     assert network_atomic_depths
     assert set(network_atomic_depths) == {baseline_atomic_depth}
 
 
-def test_unknown_create_retries_are_bounded_without_remote_growth(
+def test_unknown_create_retries_are_bounded_within_cooldown_window(
     settings,
     monkeypatch,
 ):
     Slot = _slot_model()
     settings.PUBLIC_BASE_URL = "https://rent.example.test"
+    now = [timezone.now()]
+    monkeypatch.setattr(timezone, "now", lambda: now[0])
     monkeypatch.setattr(
         "apps.linebot.rich_menus.get_rich_menu_alias",
         lambda _alias: None,
@@ -330,7 +362,129 @@ def test_unknown_create_retries_are_bounded_without_remote_growth(
     slot = Slot.objects.get(role="landlord", version=1)
     assert slot.state == Slot.State.UNKNOWN
     assert slot.create_attempts == 3
+    assert slot.create_retry_after is not None
+    assert slot.create_retry_after > now[0]
     assert creates == [slot.managed_name] * 3
+
+
+def test_unknown_create_budget_resets_after_cooldown_and_recovers(
+    settings,
+    monkeypatch,
+):
+    Slot = _slot_model()
+    settings.PUBLIC_BASE_URL = "https://rent.example.test"
+    now = [timezone.now()]
+    monkeypatch.setattr(timezone, "now", lambda: now[0])
+    aliases = {RICH_MENU_ALIASES["landlord"]: None}
+    remote = []
+    creates = []
+    monkeypatch.setattr(
+        "apps.linebot.rich_menus.get_rich_menu_alias",
+        lambda alias: aliases[alias],
+    )
+    monkeypatch.setattr(
+        "apps.linebot.rich_menus.list_rich_menus",
+        lambda: list(remote),
+    )
+
+    def create(payload):
+        creates.append(payload["name"])
+        if len(creates) <= 3:
+            raise TemporaryLineError("timeout")
+        remote.append(RichMenuSummary("healthy-candidate", payload["name"]))
+        return "healthy-candidate"
+
+    monkeypatch.setattr("apps.linebot.rich_menus.create_rich_menu", create)
+    monkeypatch.setattr(
+        "apps.linebot.rich_menus.rich_menu_image_exists",
+        lambda _menu_id: True,
+    )
+    monkeypatch.setattr(
+        "apps.linebot.rich_menus.create_rich_menu_alias",
+        lambda *, alias, rich_menu_id: aliases.__setitem__(alias, rich_menu_id),
+    )
+
+    for _ in range(3):
+        with pytest.raises(TemporaryLineError, match="timeout"):
+            _ensure_role_menu(MENU_SPECS["landlord"])
+
+    slot = Slot.objects.get(role="landlord", version=1)
+    retry_after = slot.create_retry_after
+    assert retry_after is not None
+
+    with pytest.raises(TemporaryLineError, match="create_cooldown"):
+        _ensure_role_menu(MENU_SPECS["landlord"])
+    assert len(creates) == 3
+
+    now[0] = retry_after
+    assert _ensure_role_menu(MENU_SPECS["landlord"]) == "healthy-candidate"
+    slot.refresh_from_db()
+    assert len(creates) == 4
+    assert slot.state == Slot.State.READY
+    assert slot.create_attempts == 0
+    assert slot.create_retry_after is None
+
+
+def test_late_same_token_results_are_recovered_and_surplus_cleaned_in_cooldown(
+    settings,
+    monkeypatch,
+):
+    Slot = _slot_model()
+    settings.PUBLIC_BASE_URL = "https://rent.example.test"
+    now = [timezone.now()]
+    monkeypatch.setattr(timezone, "now", lambda: now[0])
+    aliases = {RICH_MENU_ALIASES["landlord"]: None}
+    remote = []
+    deleted = []
+    creates = []
+    monkeypatch.setattr(
+        "apps.linebot.rich_menus.get_rich_menu_alias",
+        lambda alias: aliases[alias],
+    )
+    monkeypatch.setattr(
+        "apps.linebot.rich_menus.list_rich_menus",
+        lambda: list(remote),
+    )
+
+    def create(payload):
+        creates.append(payload["name"])
+        raise TemporaryLineError("timeout")
+
+    monkeypatch.setattr("apps.linebot.rich_menus.create_rich_menu", create)
+    monkeypatch.setattr(
+        "apps.linebot.rich_menus.rich_menu_image_exists",
+        lambda _menu_id: True,
+    )
+    monkeypatch.setattr(
+        "apps.linebot.rich_menus.create_rich_menu_alias",
+        lambda *, alias, rich_menu_id: aliases.__setitem__(alias, rich_menu_id),
+    )
+
+    def delete(menu_id):
+        deleted.append(menu_id)
+        remote[:] = [menu for menu in remote if menu.rich_menu_id != menu_id]
+
+    monkeypatch.setattr("apps.linebot.rich_menus.delete_rich_menu", delete)
+
+    for _ in range(3):
+        with pytest.raises(TemporaryLineError):
+            _ensure_role_menu(MENU_SPECS["landlord"])
+
+    slot = Slot.objects.get(role="landlord", version=1)
+    remote.extend(
+        [
+            RichMenuSummary("late-b", slot.managed_name),
+            RichMenuSummary("late-a", slot.managed_name),
+        ]
+    )
+
+    assert _ensure_role_menu(MENU_SPECS["landlord"]) == "late-a"
+    slot.refresh_from_db()
+    assert len(creates) == 3
+    assert deleted == ["late-b"]
+    assert slot.state == Slot.State.READY
+    assert slot.create_attempts == 0
+    assert slot.create_retry_after is None
 
 
 def test_multiple_unknown_owned_results_converge_without_touching_foreign_name(
@@ -378,6 +532,190 @@ def test_multiple_unknown_owned_results_converge_without_touching_foreign_name(
     assert _ensure_role_menu(MENU_SPECS["landlord"]) == "owned-a"
     assert deleted == ["owned-b"]
     assert RichMenuSummary("foreign", MANAGED_MENU_NAMES["landlord"]) in remote
+
+
+def test_steady_ready_roles_use_one_alias_get_each_and_zero_list_calls(
+    settings,
+    monkeypatch,
+):
+    Slot = _slot_model()
+    settings.LINE_CHANNEL_ACCESS_TOKEN = "token"
+    settings.PUBLIC_BASE_URL = "https://rent.example.test"
+    now = timezone.now()
+    expected = {}
+    for role, alias in RICH_MENU_ALIASES.items():
+        menu_id = f"ready-{role}"
+        expected[role] = menu_id
+        Slot.objects.create(
+            role=role,
+            version=1,
+            state=Slot.State.READY,
+            rich_menu_id=menu_id,
+            reconcile_after=now + CLAIM_LEASE_DURATION,
+        )
+
+    alias_gets = []
+    monkeypatch.setattr(
+        "apps.linebot.rich_menus.get_rich_menu_alias",
+        lambda alias: alias_gets.append(alias) or expected[alias.split("-")[1]],
+    )
+    monkeypatch.setattr(
+        "apps.linebot.rich_menus.list_rich_menus",
+        lambda: pytest.fail("fresh READY roles must not list menus"),
+    )
+
+    assert ensure_rich_menus() == (
+        expected["landlord"],
+        expected["tenant"],
+        expected["combined"],
+    )
+    assert alias_gets == list(RICH_MENU_ALIASES.values())
+
+
+def test_due_reconciliation_lists_once_under_interleaving(monkeypatch):
+    Slot = _slot_model()
+    now = timezone.now()
+    Slot.objects.create(
+        role="landlord",
+        version=1,
+        state=Slot.State.READY,
+        rich_menu_id="winner",
+        reconcile_after=now,
+    )
+    nested_results = []
+    list_calls = 0
+    monkeypatch.setattr(
+        "apps.linebot.rich_menus.get_rich_menu_alias",
+        lambda _alias: "winner",
+    )
+
+    def list_menus():
+        nonlocal list_calls
+        list_calls += 1
+        if list_calls == 1:
+            nested_results.append(_ensure_role_menu(MENU_SPECS["landlord"]))
+        return []
+
+    monkeypatch.setattr("apps.linebot.rich_menus.list_rich_menus", list_menus)
+
+    assert _ensure_role_menu(MENU_SPECS["landlord"]) == "winner"
+    assert nested_results == ["winner"]
+    assert list_calls == 1
+
+
+def test_waiting_due_caller_rechecks_ready_ttl_after_acquiring_claim(
+    monkeypatch,
+):
+    Slot = _slot_model()
+    slot = Slot.objects.create(
+        role="landlord",
+        version=1,
+        state=Slot.State.READY,
+        rich_menu_id="winner",
+        reconcile_after=timezone.now() + CLAIM_LEASE_DURATION,
+    )
+    monkeypatch.setattr(
+        "apps.linebot.rich_menus.get_ready_rich_menu_id",
+        lambda **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        "apps.linebot.rich_menus.get_rich_menu_alias",
+        lambda _alias: "winner",
+    )
+    monkeypatch.setattr(
+        "apps.linebot.rich_menus.list_rich_menus",
+        lambda: pytest.fail("claim winner must recheck refreshed READY state"),
+    )
+
+    assert _ensure_role_menu(MENU_SPECS["landlord"]) == "winner"
+    slot.refresh_from_db()
+    assert slot.claim_token is None
+    assert slot.claimed_until is None
+
+
+def test_alias_change_bypasses_ready_fast_path_and_records_new_winner(
+    monkeypatch,
+):
+    Slot = _slot_model()
+    slot = Slot.objects.create(
+        role="landlord",
+        version=1,
+        state=Slot.State.READY,
+        rich_menu_id="old-winner",
+        reconcile_after=timezone.now() + CLAIM_LEASE_DURATION,
+    )
+    list_calls = []
+    monkeypatch.setattr(
+        "apps.linebot.rich_menus.get_rich_menu_alias",
+        lambda _alias: "new-winner",
+    )
+    monkeypatch.setattr(
+        "apps.linebot.rich_menus.list_rich_menus",
+        lambda: list_calls.append(True) or [],
+    )
+
+    assert _ensure_role_menu(MENU_SPECS["landlord"]) == "new-winner"
+    slot.refresh_from_db()
+    assert list_calls == [True]
+    assert slot.state == Slot.State.READY
+    assert slot.rich_menu_id == "new-winner"
+    assert slot.reconcile_after > timezone.now()
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        _slot_model().State.CLEANUP_PENDING,
+        _slot_model().State.UNKNOWN,
+    ],
+)
+def test_non_ready_states_never_use_ready_fast_path(state, monkeypatch):
+    Slot = _slot_model()
+    slot = Slot.objects.create(
+        role="tenant",
+        version=1,
+        state=state,
+        rich_menu_id="winner",
+        reconcile_after=timezone.now() + CLAIM_LEASE_DURATION,
+    )
+    list_calls = []
+    monkeypatch.setattr(
+        "apps.linebot.rich_menus.get_rich_menu_alias",
+        lambda _alias: "winner",
+    )
+    monkeypatch.setattr(
+        "apps.linebot.rich_menus.list_rich_menus",
+        lambda: list_calls.append(True) or [],
+    )
+
+    assert _ensure_role_menu(MENU_SPECS["tenant"]) == "winner"
+    slot.refresh_from_db()
+    assert list_calls == [True]
+    assert slot.state == Slot.State.READY
+
+
+def test_pre_slot_alias_becomes_fast_pathable_after_first_reconciliation(
+    monkeypatch,
+):
+    Slot = _slot_model()
+    list_calls = []
+    monkeypatch.setattr(
+        "apps.linebot.rich_menus.get_rich_menu_alias",
+        lambda _alias: "pre-slot-winner",
+    )
+    monkeypatch.setattr(
+        "apps.linebot.rich_menus.list_rich_menus",
+        lambda: list_calls.append(True) or [],
+    )
+
+    assert _ensure_role_menu(MENU_SPECS["combined"]) == "pre-slot-winner"
+    slot = Slot.objects.get(role="combined", version=1)
+    assert slot.state == Slot.State.READY
+    assert slot.rich_menu_id == "pre-slot-winner"
+    assert slot.reconcile_after > timezone.now()
+
+    assert _ensure_role_menu(MENU_SPECS["combined"]) == "pre-slot-winner"
+    assert list_calls == [True]
 
 
 @pytest.mark.django_db(transaction=True)

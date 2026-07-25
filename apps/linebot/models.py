@@ -27,6 +27,8 @@ class RichMenuProvisioningSlot(models.Model):
     claim_token = models.UUIDField(null=True, blank=True, editable=False)
     claimed_until = models.DateTimeField(null=True, blank=True)
     create_attempts = models.PositiveSmallIntegerField(default=0)
+    create_retry_after = models.DateTimeField(null=True, blank=True)
+    reconcile_after = models.DateTimeField(null=True, blank=True)
     last_error = models.CharField(max_length=64, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

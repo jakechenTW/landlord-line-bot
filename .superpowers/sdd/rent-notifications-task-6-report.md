@@ -190,9 +190,10 @@ conditional token-and-expiry updates prevent the stale worker from changing
 state or deleting the replacement worker's candidate.
 
 An ambiguous create response searches only for the exact persisted ownership
-name. Up to three create attempts are recorded before the request, preventing
-unbounded remote growth while still allowing late results to be recovered.
-Image presence is checked before upload. Cleanup failures persist
+name. Up to three create attempts are recorded before the request, which
+bounded the initial create burst but also permanently exhausted the role's
+budget. The third review below replaces that terminal cap with a durable
+cooldown. Image presence is checked before upload. Cleanup failures persist
 `cleanup_pending`, release the claim, propagate the LINE error, and are retried
 by the next reconciliation. Stable role aliases and the approved
 Traditional-Chinese artwork are unchanged.
@@ -249,3 +250,104 @@ git diff --check
 The six local skips comprise the four existing PostgreSQL-only tests and the
 two new true-concurrency regressions. The migration is included; project
 dependencies and the lockfile remain unchanged.
+
+## Third formal re-review fixes
+
+The third controller review identified two P1 availability and request-budget
+problems:
+
+- three ambiguous creates with no visible exact-token result permanently
+  exhausted a role's create budget;
+- every healthy user synchronization still claimed and listed all three roles,
+  producing three `richmenu/list` requests per login against LINE's
+  low-throughput list endpoint.
+
+Migration `0002` adds explicit nullable `create_retry_after` and
+`reconcile_after` timestamps. Ambiguous creates remain limited to three per
+cooldown window. The third empty recovery persists `UNKNOWN` plus the retry
+timestamp. Before that time, runs may list the exact UUID-token name to recover
+late results but cannot create. After cooldown, an empty recovery lets the
+current claim reset the rolling budget and create again. Resetting is
+token-and-expiry conditional, so a stale worker cannot reopen the window.
+
+This limits create bursts per cooldown window; it is not an all-time bound
+during an indefinitely long partition. Exact-token recovery remains active
+during cooldown and periodic reconciliation, so observable late results
+converge on one winner and surplus owned results are deleted.
+
+Healthy READY roles now take a read-only fast path after one stable-alias GET
+when the observed ID matches the persisted winner and `reconcile_after` is
+still in the future. Ensuring all three roles therefore performs zero list
+calls and at most one alias GET per role in steady state. An expired TTL, alias
+change, `CLEANUP_PENDING`, or `UNKNOWN` state bypasses the cache.
+
+Successful claimed reconciliation records the alias winner even when the menu
+predates the slot or has a foreign name, then advances the six-hour TTL.
+Recorded winner IDs are cache validators only: deletion is still authorized
+exclusively by an exact match to the immutable UUID-derived managed name. A
+caller interleaving with due reconciliation either uses the already-observed
+stable alias while the claim is active or rechecks refreshed READY metadata
+after acquiring the row, preventing a duplicate list.
+
+Third-review RED evidence:
+
+```text
+2 failed, 13 deselected
+# The model and conditional update had no cooldown/reconcile timestamps.
+
+3 failed, 1 passed, 13 deselected
+# No retry timestamp, post-cooldown self-heal, or successful budget reset.
+
+3 failed, 3 passed, 17 deselected
+# READY still listed; changed and pre-slot alias winners were not persisted.
+
+1 failed
+# A waiter with a stale pre-claim READY read listed again after winning claim.
+```
+
+Third-review focused GREEN:
+
+```text
+uv run pytest tests/linebot tests/accounts/test_rich_menu_assignment.py -q
+99 passed, 2 skipped in 1.68s
+
+uv run ruff check apps/linebot tests/linebot \
+  tests/accounts/test_rich_menu_assignment.py
+All checks passed!
+
+DJANGO_SETTINGS_MODULE=config.settings.test uv run python manage.py \
+  makemigrations --check --dry-run
+No changes detected
+```
+
+New coverage controls time around the cooldown, proves no pre-cooldown create,
+post-cooldown recovery, late/surplus exact-token cleanup, claim-conditional
+reset, zero-list steady state across all roles, due-TTL interleaving, alias
+change invalidation, non-READY bypass, and pre-slot alias caching.
+
+Third-review final verification:
+
+```text
+uv run pytest -q
+433 passed, 6 skipped in 6.18s
+
+uv run ruff check .
+All checks passed!
+
+DJANGO_SETTINGS_MODULE=config.settings.test uv run python manage.py check
+System check identified no issues (0 silenced).
+
+DJANGO_SETTINGS_MODULE=config.settings.test uv run python manage.py \
+  makemigrations --check --dry-run
+No changes detected
+
+uv lock --check
+Resolved 75 packages in 1ms
+
+git diff --check
+(exit 0, no output)
+```
+
+The six skips remain PostgreSQL-only concurrency coverage under local SQLite
+settings. Migration `0002` is included; dependencies and lockfile are
+unchanged.
