@@ -1,3 +1,5 @@
+import hashlib
+from datetime import date
 from io import BytesIO
 from uuid import uuid4
 
@@ -10,7 +12,12 @@ from apps.documents.storage import delete_private_file, store_private_file
 from apps.leases.authorization import require_lease_role
 from apps.leases.models import Lease, LeaseMember
 from apps.notifications.services.outbox import enqueue_notification
-from apps.rent.models import PaymentReport, RentPeriod
+from apps.rent.models import (
+    PaymentProofStaging,
+    PaymentReport,
+    RentPeriod,
+    _permit_payment_report_transition,
+)
 
 ALLOWED_PROOF_CONTENT_TYPES = {"image/jpeg", "image/png"}
 MAX_PROOF_SIZE = 8 * 1024 * 1024
@@ -64,7 +71,7 @@ def change_period(*, period, actor, due_on=None, amount=None, paused=None):
         raise ValidationError("At least one period change is required.")
     if amount is not None and (type(amount) is not int or amount <= 0):
         raise ValidationError({"amount": "Amount must be a positive integer."})
-    if due_on is not None and not hasattr(due_on, "isoformat"):
+    if due_on is not None and type(due_on) is not date:
         raise ValidationError({"due_on": "A valid due date is required."})
     if paused is not None and type(paused) is not bool:
         raise ValidationError({"paused": "Paused must be a boolean."})
@@ -120,62 +127,140 @@ def _read_proof(proof_file):
 
 
 def report_payment(*, period, actor, note, proof_file=None):
-    stored = None
-    try:
-        with transaction.atomic():
-            locked = _locked_period(period)
-            _require_active_lease(locked)
-            require_lease_role(
-                user=actor,
-                lease=locked.lease,
-                roles={LeaseMember.Role.TENANT},
-            )
-            if locked.reminders_paused:
-                raise ValidationError("Payment reporting is paused for this period.")
-            if locked.status != RentPeriod.Status.WAITING:
-                raise ValidationError("This period cannot accept a payment report.")
+    with transaction.atomic():
+        locked = _locked_period(period)
+        _require_active_lease(locked)
+        require_lease_role(
+            user=actor,
+            lease=locked.lease,
+            roles={LeaseMember.Role.TENANT},
+        )
+        if locked.reminders_paused:
+            raise ValidationError("Payment reporting is paused for this period.")
+        if locked.status != RentPeriod.Status.WAITING:
+            raise ValidationError("This period cannot accept a payment report.")
 
-            if proof_file is not None:
-                content, content_type = _read_proof(proof_file)
-                stored = store_private_file(
-                    key=(
-                        f"leases/{locked.lease_id}/payment-proofs/{uuid4()}"
-                    ),
-                    content=BytesIO(content),
-                    content_type=content_type,
-                )
+        proof = None
+        if proof_file is not None:
+            content, content_type = _read_proof(proof_file)
+            proof = {
+                "content": content,
+                "content_type": content_type,
+                "size": len(content),
+                "sha256": hashlib.sha256(content).hexdigest(),
+                "storage_key": (
+                    f"leases/{locked.lease_id}/payment-proofs/{uuid4()}"
+                ),
+            }
 
+        with _permit_payment_report_transition(PaymentReport.CREATE_OPERATION):
             report = PaymentReport.objects.create(
                 period=locked,
                 submitted_by=actor,
                 note=note,
-                proof_storage_key="" if stored is None else stored.key,
-                proof_content_type="" if stored is None else stored.content_type,
-                proof_size=None if stored is None else stored.size,
-                proof_sha256="" if stored is None else stored.sha256,
             )
-            locked.status = RentPeriod.Status.PENDING_CONFIRMATION
-            locked.save(update_fields=["status"])
-            record_event(
-                actor=actor,
-                action="payment.reported",
-                target=report,
-                before={"period_status": RentPeriod.Status.WAITING},
-                after={"period_status": RentPeriod.Status.PENDING_CONFIRMATION},
-            )
-            _notify_counterparts(
+        locked.status = RentPeriod.Status.PENDING_CONFIRMATION
+        locked.save(update_fields=["status"])
+        record_event(
+            actor=actor,
+            action="payment.reported",
+            target=report,
+            before={"period_status": RentPeriod.Status.WAITING},
+            after={"period_status": RentPeriod.Status.PENDING_CONFIRMATION},
+        )
+        _notify_counterparts(
+            report=report,
+            role=LeaseMember.Role.LANDLORD,
+            event_type="payment.reported",
+        )
+        if proof is not None:
+            staging = PaymentProofStaging.objects.create(
                 report=report,
-                role=LeaseMember.Role.LANDLORD,
-                event_type="payment.reported",
+                **proof,
             )
-        return report
-    except Exception:
+            transaction.on_commit(
+                lambda staging_id=staging.id: finalize_payment_proof(
+                    staging_id=staging_id
+                ),
+                robust=True,
+            )
+
+    report.refresh_from_db()
+    return report
+
+
+def _mark_staging_failure(*, staging_id, error):
+    with transaction.atomic():
+        staging = PaymentProofStaging.objects.select_for_update().filter(
+            pk=staging_id
+        ).first()
+        if staging is None:
+            return
+        staging.attempts += 1
+        staging.last_error = str(error)[:2000]
+        staging.save(update_fields=["attempts", "last_error"])
+
+
+def finalize_payment_proof(*, staging_id):
+    stored = None
+    try:
+        with transaction.atomic():
+            staging = (
+                PaymentProofStaging.objects.select_for_update()
+                .select_related("report")
+                .filter(pk=staging_id)
+                .first()
+            )
+            if staging is None:
+                return False
+            report = staging.report
+            if report.proof_storage_key:
+                if (
+                    report.proof_storage_key == staging.storage_key
+                    and report.proof_content_type == staging.content_type
+                    and report.proof_size == staging.size
+                    and report.proof_sha256 == staging.sha256
+                ):
+                    staging.delete()
+                    return True
+                raise ValidationError("Existing payment proof metadata is inconsistent.")
+
+            try:
+                stored = store_private_file(
+                    key=staging.storage_key,
+                    content=BytesIO(bytes(staging.content)),
+                    content_type=staging.content_type,
+                )
+            except Exception as error:
+                staging.attempts += 1
+                staging.last_error = str(error)[:2000]
+                staging.save(update_fields=["attempts", "last_error"])
+                return False
+
+            if (
+                stored.key != staging.storage_key
+                or stored.content_type != staging.content_type
+                or stored.size != staging.size
+                or stored.sha256 != staging.sha256
+            ):
+                raise ValidationError("Stored payment proof metadata is inconsistent.")
+
+            report.proof_storage_key = stored.key
+            report.proof_content_type = stored.content_type
+            report.proof_size = stored.size
+            report.proof_sha256 = stored.sha256
+            with _permit_payment_report_transition(PaymentReport.PROOF_OPERATION):
+                report.save(update_fields=PaymentReport.PROOF_FIELDS)
+            staging.delete()
+        return True
+    except Exception as error:
         if stored is not None:
             try:
                 delete_private_file(key=stored.key)
             except Exception:
                 pass
-        raise
+        _mark_staging_failure(staging_id=staging_id, error=error)
+        return False
 
 
 @transaction.atomic
@@ -211,14 +296,8 @@ def review_payment(*, report, actor, decision, note=""):
     locked_report.reviewed_by = actor
     locked_report.reviewed_at = timezone.now()
     locked_report.review_note = note
-    locked_report.save(
-        update_fields=[
-            "status",
-            "reviewed_by",
-            "reviewed_at",
-            "review_note",
-        ]
-    )
+    with _permit_payment_report_transition(PaymentReport.REVIEW_OPERATION):
+        locked_report.save(update_fields=PaymentReport.REVIEW_FIELDS)
     locked_period.status = period_status
     locked_period.save(update_fields=["status"])
     record_event(

@@ -1,4 +1,5 @@
-from datetime import date
+import hashlib
+from datetime import date, datetime
 from uuid import UUID
 
 import pytest
@@ -11,8 +12,18 @@ from apps.audit.models import AuditEvent
 from apps.documents.storage import StoredObject
 from apps.leases.models import Lease, LeaseDocument, LeaseMember, Property
 from apps.notifications.models import NotificationDelivery
-from apps.rent.models import PaymentReport, RentPeriod, RentSchedule
-from apps.rent.services.payments import change_period, report_payment, review_payment
+from apps.rent.models import (
+    PaymentProofStaging,
+    PaymentReport,
+    RentPeriod,
+    RentSchedule,
+)
+from apps.rent.services.payments import (
+    change_period,
+    finalize_payment_proof,
+    report_payment,
+    review_payment,
+)
 
 
 @pytest.fixture
@@ -147,6 +158,28 @@ def test_change_period_rejects_invalid_or_missing_changes(period, users):
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize(
+    "invalid_due_on",
+    [
+        datetime(2026, 8, 12, 10, 30),
+        "2026-08-12",
+        type("DateLike", (), {"isoformat": lambda self: "2026-08-12"})(),
+    ],
+)
+def test_change_period_requires_exact_date(period, users, invalid_due_on):
+    with pytest.raises(ValidationError):
+        change_period(
+            period=period,
+            actor=users["landlord"],
+            due_on=invalid_due_on,
+        )
+
+    period.refresh_from_db()
+    assert period.due_on == date(2026, 8, 5)
+    assert not AuditEvent.objects.filter(action="rent.period.changed").exists()
+
+
+@pytest.mark.django_db
 def test_tenant_reports_and_active_landlords_are_notified(period, users):
     report = report_payment(
         period=period, actor=users["tenant"], note="已轉帳，末五碼 12345"
@@ -248,7 +281,7 @@ def _proof(content=b"proof", content_type="image/jpeg"):
 
 @pytest.mark.django_db
 def test_optional_proof_is_stored_privately_after_authorization(
-    period, users, monkeypatch
+    period, users, monkeypatch, django_capture_on_commit_callbacks
 ):
     calls = []
 
@@ -259,17 +292,19 @@ def test_optional_proof_is_stored_privately_after_authorization(
             key=key,
             size=len(body),
             content_type=content_type,
-            sha256="a" * 64,
+            sha256=hashlib.sha256(body).hexdigest(),
         )
 
     monkeypatch.setattr("apps.rent.services.payments.store_private_file", fake_store)
 
-    report = report_payment(
-        period=period,
-        actor=users["tenant"],
-        note="附證明",
-        proof_file=_proof(),
-    )
+    with django_capture_on_commit_callbacks(execute=True):
+        report = report_payment(
+            period=period,
+            actor=users["tenant"],
+            note="附證明",
+            proof_file=_proof(),
+        )
+    report.refresh_from_db()
 
     assert calls[0][0].startswith(f"leases/{period.lease_id}/payment-proofs/")
     UUID(calls[0][0].rsplit("/", 1)[1])
@@ -277,7 +312,7 @@ def test_optional_proof_is_stored_privately_after_authorization(
     assert report.proof_storage_key == calls[0][0]
     assert report.proof_content_type == "image/jpeg"
     assert report.proof_size == 5
-    assert report.proof_sha256 == "a" * 64
+    assert report.proof_sha256 == hashlib.sha256(b"proof").hexdigest()
     assert LeaseDocument.objects.count() == 0
 
 
@@ -296,6 +331,7 @@ def test_unauthorized_actor_is_rejected_before_proof_is_read(period, users):
             note="不應成功",
             proof_file=ExplodingFile(),
         )
+    assert PaymentProofStaging.objects.count() == 0
 
 
 @pytest.mark.django_db
@@ -320,20 +356,179 @@ def test_proof_validation_rejects_type_size_and_empty(period, users, proof):
 
 
 @pytest.mark.django_db
-def test_uploaded_proof_is_deleted_when_database_work_fails(period, users, monkeypatch):
+def test_outer_transaction_rollback_never_uploads_proof(period, users, monkeypatch):
+    uploads = []
+    monkeypatch.setattr(
+        "apps.rent.services.payments.store_private_file",
+        lambda **kwargs: uploads.append(kwargs),
+    )
+
+    with pytest.raises(RuntimeError, match="caller rollback"), transaction.atomic():
+        report_payment(
+            period=period, actor=users["tenant"], note="附證明", proof_file=_proof()
+        )
+        assert PaymentProofStaging.objects.count() == 1
+        assert uploads == []
+        raise RuntimeError("caller rollback")
+
+    assert uploads == []
+    assert PaymentProofStaging.objects.count() == 0
+    assert PaymentReport.objects.count() == 0
+    period.refresh_from_db()
+    assert period.status == RentPeriod.Status.WAITING
+
+
+@pytest.mark.django_db
+def test_successful_outer_commit_uploads_and_finalizes_proof(
+    period, users, monkeypatch, django_capture_on_commit_callbacks
+):
+    calls = []
+
+    def fake_store(*, key, content, content_type):
+        body = content.read()
+        calls.append((key, body, content_type))
+        return StoredObject(
+            key=key,
+            size=len(body),
+            content_type=content_type,
+            sha256=hashlib.sha256(body).hexdigest(),
+        )
+
+    monkeypatch.setattr("apps.rent.services.payments.store_private_file", fake_store)
+
+    with django_capture_on_commit_callbacks(execute=True):
+        with transaction.atomic():
+            report = report_payment(
+                period=period,
+                actor=users["tenant"],
+                note="附證明",
+                proof_file=_proof(),
+            )
+            assert calls == []
+            assert report.proof_storage_key == ""
+            staging_id = PaymentProofStaging.objects.get(report=report).id
+
+    report.refresh_from_db()
+    assert len(calls) == 1
+    assert report.proof_storage_key == calls[0][0]
+    assert report.proof_size == 5
+    assert report.proof_sha256 == hashlib.sha256(b"proof").hexdigest()
+    assert not PaymentProofStaging.objects.filter(pk=staging_id).exists()
+
+
+@pytest.mark.django_db
+def test_upload_failure_retains_retryable_staging_without_metadata(
+    period, users, monkeypatch, django_capture_on_commit_callbacks
+):
+    monkeypatch.setattr(
+        "apps.rent.services.payments.store_private_file",
+        lambda **kwargs: (_ for _ in ()).throw(RuntimeError("storage unavailable")),
+    )
+
+    with django_capture_on_commit_callbacks(execute=True):
+        report = report_payment(
+            period=period,
+            actor=users["tenant"],
+            note="附證明",
+            proof_file=_proof(),
+        )
+
+    report.refresh_from_db()
+    staging = PaymentProofStaging.objects.get(report=report)
+    assert report.proof_storage_key == ""
+    assert report.proof_size is None
+    assert staging.attempts == 1
+    assert staging.last_error
+    assert staging.content == b"proof"
+
+
+@pytest.mark.django_db
+def test_finalize_payment_proof_is_retryable_and_idempotent(
+    period, users, monkeypatch, django_capture_on_commit_callbacks
+):
+    monkeypatch.setattr(
+        "apps.rent.services.payments.store_private_file",
+        lambda **kwargs: (_ for _ in ()).throw(RuntimeError("first failure")),
+    )
+    with django_capture_on_commit_callbacks(execute=True):
+        report = report_payment(
+            period=period, actor=users["tenant"], note="附證明", proof_file=_proof()
+        )
+    staging_id = PaymentProofStaging.objects.get(report=report).id
+    calls = []
+
+    def successful_store(*, key, content, content_type):
+        body = content.read()
+        calls.append(key)
+        return StoredObject(
+            key=key,
+            size=len(body),
+            content_type=content_type,
+            sha256=hashlib.sha256(body).hexdigest(),
+        )
+
+    monkeypatch.setattr(
+        "apps.rent.services.payments.store_private_file", successful_store
+    )
+
+    assert finalize_payment_proof(staging_id=staging_id) is True
+    assert finalize_payment_proof(staging_id=staging_id) is False
+
+    report.refresh_from_db()
+    assert calls == [report.proof_storage_key]
+    assert report.proof_sha256 == hashlib.sha256(b"proof").hexdigest()
+    assert not PaymentProofStaging.objects.filter(pk=staging_id).exists()
+
+
+@pytest.mark.django_db
+def test_post_upload_finalize_failure_deletes_object_and_retains_staging(
+    period, users, monkeypatch
+):
+    report = report_payment(
+        period=period, actor=users["tenant"], note="附證明", proof_file=_proof()
+    )
+    staging = PaymentProofStaging.objects.get(report=report)
     monkeypatch.setattr(
         "apps.rent.services.payments.store_private_file",
         lambda **kwargs: StoredObject(
-            key="leases/test/payment-proofs/object",
-            size=5,
-            content_type="image/jpeg",
-            sha256="b" * 64,
+            key=staging.storage_key,
+            size=staging.size,
+            content_type=staging.content_type,
+            sha256=staging.sha256,
         ),
     )
     deleted = []
     monkeypatch.setattr(
         "apps.rent.services.payments.delete_private_file",
         lambda *, key: deleted.append(key),
+    )
+    original_save = PaymentReport.save
+
+    def fail_proof_save(self, *args, **kwargs):
+        if kwargs.get("update_fields") == PaymentReport.PROOF_FIELDS:
+            raise RuntimeError("database finalize failed")
+        return original_save(self, *args, **kwargs)
+
+    monkeypatch.setattr(PaymentReport, "save", fail_proof_save)
+
+    assert finalize_payment_proof(staging_id=staging.id) is False
+
+    report.refresh_from_db()
+    staging.refresh_from_db()
+    assert deleted == [staging.storage_key]
+    assert report.proof_storage_key == ""
+    assert staging.attempts == 1
+    assert "database finalize failed" in staging.last_error
+
+
+@pytest.mark.django_db
+def test_notification_failure_prevents_proof_staging_and_upload(
+    period, users, monkeypatch
+):
+    uploads = []
+    monkeypatch.setattr(
+        "apps.rent.services.payments.store_private_file",
+        lambda **kwargs: uploads.append(kwargs),
     )
     monkeypatch.setattr(
         "apps.rent.services.payments.enqueue_notification",
@@ -342,16 +537,76 @@ def test_uploaded_proof_is_deleted_when_database_work_fails(period, users, monke
 
     with pytest.raises(RuntimeError, match="outbox"):
         report_payment(
-            period=period,
-            actor=users["tenant"],
-            note="附證明",
-            proof_file=_proof(),
+            period=period, actor=users["tenant"], note="附證明", proof_file=_proof()
         )
 
-    assert deleted == ["leases/test/payment-proofs/object"]
+    assert uploads == []
+    assert PaymentProofStaging.objects.count() == 0
     assert PaymentReport.objects.count() == 0
-    period.refresh_from_db()
-    assert period.status == RentPeriod.Status.WAITING
+
+
+@pytest.mark.django_db
+def test_payment_report_direct_create_is_blocked(period, users):
+    with pytest.raises(ValidationError, match="service"):
+        PaymentReport.objects.create(
+            period=period,
+            submitted_by=users["tenant"],
+            note="bypass",
+        )
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("period_id", 999999),
+        ("submitted_by_id", 999999),
+        ("note", "rewritten"),
+        ("proof_storage_key", "forged"),
+        ("proof_content_type", "image/png"),
+        ("proof_size", 99),
+        ("proof_sha256", "e" * 64),
+        ("status", PaymentReport.Status.CONFIRMED),
+        ("reviewed_by_id", 999999),
+        ("reviewed_at", timezone.now()),
+        ("review_note", "rewritten"),
+    ],
+)
+def test_payment_report_instance_history_cannot_be_mutated(
+    period, users, field, value
+):
+    report = report_payment(period=period, actor=users["tenant"], note="original")
+    setattr(report, field, value)
+
+    with pytest.raises(ValidationError, match="immutable"):
+        report.save()
+
+
+@pytest.mark.django_db
+def test_payment_report_queryset_mutations_are_blocked(period, users):
+    report = report_payment(period=period, actor=users["tenant"], note="original")
+
+    with pytest.raises(ValidationError, match="immutable"):
+        PaymentReport.objects.filter(pk=report.pk).update(note="rewritten")
+    with pytest.raises(ValidationError, match="immutable"):
+        PaymentReport.objects.filter(pk=report.pk).delete()
+    report.note = "rewritten"
+    with pytest.raises(ValidationError, match="immutable"):
+        PaymentReport.objects.bulk_update([report], ["note"])
+    with pytest.raises(ValidationError, match="immutable"):
+        report.delete()
+
+    report.refresh_from_db()
+    assert report.note == "original"
+
+
+@pytest.mark.django_db
+def test_period_delete_can_still_cascade_payment_history(period, users):
+    report = report_payment(period=period, actor=users["tenant"], note="original")
+
+    period.delete()
+
+    assert not PaymentReport.objects.filter(pk=report.pk).exists()
 
 
 @pytest.mark.django_db

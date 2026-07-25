@@ -1,8 +1,22 @@
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
+
+_payment_report_transition = ContextVar("payment_report_transition", default=None)
+
+
+@contextmanager
+def _permit_payment_report_transition(operation):
+    token = _payment_report_transition.set(operation)
+    try:
+        yield
+    finally:
+        _payment_report_transition.reset(token)
 
 
 class RentSchedule(models.Model):
@@ -73,6 +87,33 @@ class RentPeriod(models.Model):
         return self.status == self.Status.WAITING and self.due_on < on
 
 
+class PaymentReportQuerySet(models.QuerySet):
+    def create(self, **kwargs):
+        if _payment_report_transition.get() != "create":
+            raise ValidationError("Payment reports must be created through the payment service.")
+        return super().create(**kwargs)
+
+    def bulk_create(
+        self,
+        objs,
+        batch_size=None,
+        ignore_conflicts=False,
+        update_conflicts=False,
+        update_fields=None,
+        unique_fields=None,
+    ):
+        raise ValidationError("Payment report history is immutable.")
+
+    def update(self, **kwargs):
+        raise ValidationError("Payment report history is immutable.")
+
+    def bulk_update(self, objs, fields, batch_size=None):
+        raise ValidationError("Payment report history is immutable.")
+
+    def delete(self):
+        raise ValidationError("Payment report history is immutable.")
+
+
 class PaymentReport(models.Model):
     class Status(models.TextChoices):
         SUBMITTED = "submitted", "Submitted"
@@ -111,8 +152,48 @@ class PaymentReport(models.Model):
     review_note = models.TextField(blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
+    objects = PaymentReportQuerySet.as_manager()
+
+    CREATE_OPERATION = "create"
+    PROOF_OPERATION = "proof"
+    REVIEW_OPERATION = "review"
+    PROOF_FIELDS = {
+        "proof_storage_key",
+        "proof_content_type",
+        "proof_size",
+        "proof_sha256",
+    }
+    REVIEW_FIELDS = {
+        "status",
+        "reviewed_by",
+        "reviewed_at",
+        "review_note",
+    }
+    REVIEW_VALUE_FIELDS = {
+        "status",
+        "reviewed_by_id",
+        "reviewed_at",
+        "review_note",
+    }
+    IMMUTABLE_FIELDS = {
+        "period_id",
+        "submitted_by_id",
+        "note",
+        "proof_storage_key",
+        "proof_content_type",
+        "proof_size",
+        "proof_sha256",
+        "status",
+        "reviewed_by_id",
+        "reviewed_at",
+        "review_note",
+        "created_at",
+    }
+
     class Meta:
         ordering = ("created_at", "id")
+        base_manager_name = "objects"
+        default_manager_name = "objects"
         constraints = [
             models.UniqueConstraint(
                 fields=("period",),
@@ -136,3 +217,51 @@ class PaymentReport(models.Model):
                 name="payment_report_review_metadata_matches_status",
             ),
         ]
+
+    def save(self, *args, **kwargs):
+        operation = _payment_report_transition.get()
+        if self._state.adding:
+            if operation != self.CREATE_OPERATION:
+                raise ValidationError(
+                    "Payment reports must be created through the payment service."
+                )
+        else:
+            transition_fields = {
+                self.PROOF_OPERATION: (self.PROOF_FIELDS, self.PROOF_FIELDS),
+                self.REVIEW_OPERATION: (
+                    self.REVIEW_FIELDS,
+                    self.REVIEW_VALUE_FIELDS,
+                ),
+            }.get(operation)
+            update_fields = set(kwargs.get("update_fields") or ())
+            if transition_fields is None or update_fields != transition_fields[0]:
+                raise ValidationError("Payment report history is immutable.")
+            stored = type(self)._base_manager.only(*self.IMMUTABLE_FIELDS).get(pk=self.pk)
+            changed = {
+                field
+                for field in self.IMMUTABLE_FIELDS
+                if getattr(self, field) != getattr(stored, field)
+            }
+            if not changed.issubset(transition_fields[1]):
+                raise ValidationError("Payment report history is immutable.")
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError("Payment report history is immutable.")
+
+
+class PaymentProofStaging(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    report = models.OneToOneField(
+        PaymentReport,
+        on_delete=models.CASCADE,
+        related_name="proof_staging",
+    )
+    storage_key = models.CharField(max_length=500, unique=True)
+    content = models.BinaryField()
+    content_type = models.CharField(max_length=100)
+    size = models.PositiveIntegerField()
+    sha256 = models.CharField(max_length=64)
+    attempts = models.PositiveSmallIntegerField(default=0)
+    last_error = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
