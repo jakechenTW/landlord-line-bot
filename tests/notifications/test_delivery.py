@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import date, timedelta
 from uuid import UUID
 
 import pytest
@@ -13,6 +13,7 @@ from apps.linebot.client import (
     TemporaryLineError,
     push_message,
 )
+from apps.leases.models import Lease, LeaseMember, Property
 from apps.notifications.models import NotificationDelivery
 from apps.notifications.services.outbox import CLAIM_LEASE_DURATION, enqueue_notification
 from apps.notifications.tasks import (
@@ -20,6 +21,11 @@ from apps.notifications.tasks import (
     build_delivery_messages,
     deliver_notification,
     deliver_pending_notifications,
+)
+from apps.rent.models import (
+    PaymentReport,
+    RentPeriod,
+    _permit_payment_report_transition,
 )
 
 
@@ -31,17 +37,56 @@ def recipient(django_user_model):
 
 
 @pytest.fixture
-def delivery(recipient, settings):
+def delivery_context(recipient, django_user_model):
+    landlord = django_user_model.objects.create_user(
+        line_subject="delivery-landlord"
+    )
+    property_ = Property.objects.create(
+        owner=landlord, name="通知測試宅", address="台北市"
+    )
+    lease = Lease.objects.create(
+        property=property_,
+        starts_on=date(2026, 1, 1),
+        ends_on=date(2026, 12, 31),
+        monthly_rent=18_000,
+        deposit=36_000,
+        due_day=5,
+    )
+    LeaseMember.objects.create(
+        lease=lease, user=landlord, role=LeaseMember.Role.LANDLORD
+    )
+    LeaseMember.objects.create(
+        lease=lease, user=recipient, role=LeaseMember.Role.TENANT
+    )
+    period = RentPeriod.objects.create(
+        lease=lease,
+        year=2026,
+        month=7,
+        due_on=date(2026, 7, 5),
+        amount=18_000,
+    )
+    with _permit_payment_report_transition(PaymentReport.CREATE_OPERATION):
+        report = PaymentReport.objects.create(
+            period=period,
+            submitted_by=recipient,
+            note="private-note",
+        )
+    return {
+        "lease_id": str(lease.id),
+        "period_id": str(period.id),
+        "report_id": str(report.id),
+    }
+
+
+@pytest.fixture
+def delivery(recipient, settings, delivery_context):
     settings.LINE_CHANNEL_ACCESS_TOKEN = "configured-access-token"
+    settings.PUBLIC_BASE_URL = "https://rent.example.test"
     item = enqueue_notification(
         unique_key="payment:report-1:reported:recipient",
         recipient=recipient,
         event_type="payment.reported",
-        payload={
-            "lease_id": "lease-secret-id",
-            "period_id": "period-secret-id",
-            "report_id": "report-secret-id",
-        },
+        payload=delivery_context,
         available_at=timezone.now() - timedelta(minutes=1),
     )
     item.status = NotificationDelivery.Status.PROCESSING
@@ -54,20 +99,22 @@ def delivery(recipient, settings):
 @pytest.mark.parametrize(
     ("event_type", "expected"),
     [
-        ("payment.reported", "房客已回報本期租金付款，請登入查看並確認。"),
-        ("payment.confirmed", "房東已確認收到本期租金。"),
-        ("payment.returned", "房東已退回本期付款回報，請登入查看並重新處理。"),
+        ("payment.reported", "付款已回報"),
+        ("payment.confirmed", "付款已確認"),
+        ("payment.returned", "付款回報已退回"),
     ],
 )
 def test_payment_events_map_to_safe_traditional_chinese_text(
     delivery, event_type, expected
 ):
     delivery.event_type = event_type
-    delivery.payload = {"proof_storage_key": "secret-proof", "note": "private-note"}
 
-    assert build_delivery_messages(delivery) == [{"type": "text", "text": expected}]
-    assert "secret" not in expected
-    assert "private" not in expected
+    [message] = build_delivery_messages(delivery)
+
+    assert message["type"] == "flex"
+    assert message["altText"] == expected
+    assert "secret-proof" not in str(message)
+    assert "private-note" not in str(message)
 
 
 @pytest.mark.django_db
@@ -398,22 +445,23 @@ def test_send_after_long_configuration_outage_starts_fresh_window(
 
 @pytest.mark.django_db
 def test_batch_counts_configuration_error_and_continues(
-    recipient, settings, monkeypatch
+    recipient, settings, monkeypatch, delivery_context
 ):
     settings.LINE_CHANNEL_ACCESS_TOKEN = "configured-access-token"
+    settings.PUBLIC_BASE_URL = "https://rent.example.test"
     now = timezone.now()
     first = enqueue_notification(
         unique_key="configuration-error-first",
         recipient=recipient,
         event_type="payment.reported",
-        payload={},
+        payload=delivery_context,
         available_at=now - timedelta(minutes=2),
     )
     second = enqueue_notification(
         unique_key="configuration-error-second",
         recipient=recipient,
         event_type="payment.confirmed",
-        payload={},
+        payload=delivery_context,
         available_at=now - timedelta(minutes=1),
     )
     calls = 0
@@ -545,22 +593,23 @@ def test_unexpected_worker_crash_leaves_processing_for_stale_reclaim(
 
 @pytest.mark.django_db
 def test_batch_claims_via_outbox_and_continues_after_unexpected_error(
-    recipient, settings, monkeypatch
+    recipient, settings, monkeypatch, delivery_context
 ):
     settings.LINE_CHANNEL_ACCESS_TOKEN = "configured-access-token"
+    settings.PUBLIC_BASE_URL = "https://rent.example.test"
     now = timezone.now()
     first = enqueue_notification(
         unique_key="batch-first",
         recipient=recipient,
         event_type="payment.reported",
-        payload={},
+        payload=delivery_context,
         available_at=now - timedelta(minutes=2),
     )
     second = enqueue_notification(
         unique_key="batch-second",
         recipient=recipient,
         event_type="payment.confirmed",
-        payload={},
+        payload=delivery_context,
         available_at=now - timedelta(minutes=1),
     )
     calls = []

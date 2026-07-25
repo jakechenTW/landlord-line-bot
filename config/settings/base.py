@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 
 import dj_database_url
+from celery.schedules import crontab
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 
@@ -81,6 +82,7 @@ AUTH_USER_MODEL = "accounts.User"
 LINE_LOGIN_CHANNEL_ID = os.environ.get("LINE_LOGIN_CHANNEL_ID", "")
 LINE_LIFF_ID = os.environ.get("LINE_LIFF_ID", "")
 LIFF_APP_URL = os.environ.get("LIFF_APP_URL", "")
+PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "")
 LINE_CHANNEL_SECRET = os.environ.get("LINE_CHANNEL_SECRET", "")
 LINE_CHANNEL_ACCESS_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "")
 LOGIN_URL = "/app/login"
@@ -105,6 +107,7 @@ PAYMENT_PROOF_STAGING_ACTIVE_KEY_VERSION = os.environ.get(
 
 CELERY_BROKER_URL = os.environ.get("CELERY_BROKER_URL", "redis://localhost:6379/0")
 CELERY_RESULT_BACKEND = os.environ.get("CELERY_RESULT_BACKEND", "redis://localhost:6379/1")
+CELERY_TIMEZONE = TIME_ZONE
 CELERY_BEAT_SCHEDULE = {
     "retry-payment-proof-staging": {
         "task": "apps.rent.tasks.retry_payment_proof_staging",
@@ -113,6 +116,10 @@ CELERY_BEAT_SCHEDULE = {
     "deliver-pending-notifications": {
         "task": "apps.notifications.tasks.deliver_pending_notifications",
         "schedule": 60.0,
+    },
+    "plan-daily-reminders": {
+        "task": "apps.rent.tasks.plan_daily_reminders",
+        "schedule": crontab(hour=0, minute=5),
     },
 }
 

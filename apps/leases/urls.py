@@ -1,6 +1,7 @@
 from django.urls import path
 
 from apps.leases.views import documents, invitations
+from apps.rent import views as rent_views
 
 
 urlpatterns = [
@@ -10,6 +11,11 @@ urlpatterns = [
 ]
 
 app_urlpatterns = [
+    path(
+        "<uuid:lease_id>/rent",
+        rent_views.periods,
+        name="app-lease-rent",
+    ),
     path(
         "<uuid:lease_id>/documents",
         documents.index,

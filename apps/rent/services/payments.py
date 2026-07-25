@@ -389,3 +389,58 @@ def review_payment(*, report, actor, decision, note=""):
         event_type=event_type,
     )
     return locked_period
+
+
+@transaction.atomic
+def record_offline_payment(*, period, actor):
+    locked = _locked_period(period)
+    _require_active_lease(locked)
+    require_lease_role(
+        user=actor,
+        lease=locked.lease,
+        roles={LeaseMember.Role.LANDLORD},
+    )
+    if locked.status != RentPeriod.Status.WAITING:
+        raise ValidationError("Only a waiting period can be recorded as paid.")
+
+    locked.status = RentPeriod.Status.PAID
+    locked.save(update_fields=["status"])
+    record_event(
+        actor=actor,
+        action="payment.offline_recorded",
+        target=locked.lease,
+        before={
+            "period_id": str(locked.id),
+            "period_status": RentPeriod.Status.WAITING,
+        },
+        after={
+            "period_id": str(locked.id),
+            "period_status": RentPeriod.Status.PAID,
+        },
+    )
+    recipients = (
+        LeaseMember.objects.active()
+        .filter(
+            lease=locked.lease,
+            role=LeaseMember.Role.TENANT,
+            user__is_active=True,
+        )
+        .select_related("user")
+        .order_by("user_id")
+    )
+    payload = {
+        "lease_id": str(locked.lease_id),
+        "period_id": str(locked.id),
+    }
+    now = timezone.now()
+    for membership in recipients:
+        enqueue_notification(
+            unique_key=(
+                f"payment:period:{locked.id}:offline:{membership.user_id}"
+            ),
+            recipient=membership.user,
+            event_type="payment.offline_recorded",
+            payload=payload,
+            available_at=now,
+        )
+    return locked

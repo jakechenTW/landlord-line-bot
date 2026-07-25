@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+
+{% block title %}{{ lease.property.name }}租金{% endblock %}
+
+{% block content %}
+  <p><a href="{% url 'app-lease-detail' lease.id %}">返回租約</a></p>
+  <article class="card">
+    <h1>{{ lease.property.name }}租金</h1>
+    <p>{{ lease.starts_on }} 至 {{ lease.ends_on }}</p>
+    {% if read_only %}<p>租約已結束，目前僅供查閱。</p>{% endif %}
+    {% if error %}<p class="errorlist">{{ error }}</p>{% endif %}
+  </article>
+
+  {% for period in periods %}
+    <section class="card">
+      <h2>{{ period.year }}-{{ period.month|stringformat:"02d" }}</h2>
+      <p>到期日：{{ period.due_on }}</p>
+      <p>金額：NT$ {{ period.display_amount }}</p>
+      <p>狀態：{{ period.get_status_display }}</p>
+
+      {% if not read_only and membership.role == "tenant" and period.status == "waiting" and not period.reminders_paused %}
+        <form method="post" enctype="multipart/form-data">
+          {% csrf_token %}
+          <input type="hidden" name="action" value="report">
+          <input type="hidden" name="period_id" value="{{ period.id }}">
+          <label>付款備註<input name="note" maxlength="2000"></label>
+          <label>付款證明（選填）<input type="file" name="proof_file" accept="image/jpeg,image/png"></label>
+          <button class="button" type="submit">回報付款</button>
+        </form>
+      {% endif %}
+
+      {% if not read_only and membership.role == "landlord" %}
+        {% for report in period.payment_reports.all %}
+          {% if report.status == "submitted" %}
+            <form method="post">
+              {% csrf_token %}
+              <input type="hidden" name="action" value="review">
+              <input type="hidden" name="report_id" value="{{ report.id }}">
+              <label>審核備註<input name="review_note" maxlength="2000"></label>
+              <button class="button" type="submit" name="decision" value="confirm">確認收款</button>
+              <button type="submit" name="decision" value="return">退回</button>
+            </form>
+          {% endif %}
+        {% endfor %}
+        {% if period.status == "waiting" %}
+          <form method="post">
+            {% csrf_token %}
+            <input type="hidden" name="action" value="change">
+            <input type="hidden" name="period_id" value="{{ period.id }}">
+            <label>到期日<input type="date" name="due_on" value="{{ period.due_on|date:'Y-m-d' }}" required></label>
+            <label>金額<input type="number" name="amount" min="1" value="{{ period.amount }}" required></label>
+            <label>提醒
+              <select name="paused">
+                <option value="false"{% if not period.reminders_paused %} selected{% endif %}>啟用</option>
+                <option value="true"{% if period.reminders_paused %} selected{% endif %}>暫停</option>
+              </select>
+            </label>
+            <button class="button" type="submit">儲存單期調整</button>
+          </form>
+          <form method="post">
+            {% csrf_token %}
+            <input type="hidden" name="action" value="offline">
+            <input type="hidden" name="period_id" value="{{ period.id }}">
+            <button class="button" type="submit">登記線下收款</button>
+          </form>
+        {% endif %}
+      {% endif %}
+    </section>
+  {% empty %}
+    <p>目前沒有租金期別。</p>
+  {% endfor %}
+{% endblock %}

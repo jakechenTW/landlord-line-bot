@@ -4,6 +4,7 @@ from datetime import timedelta
 from uuid import NAMESPACE_URL, uuid5
 
 from celery import shared_task
+from django.core.exceptions import ValidationError
 from django.utils import timezone
 
 from apps.linebot.client import (
@@ -14,6 +15,9 @@ from apps.linebot.client import (
 )
 from apps.notifications.models import NotificationDelivery
 from apps.notifications.services.outbox import claim_pending
+from apps.leases.models import Lease
+from apps.rent.messages import build_lease_expiry_message, build_rent_message
+from apps.rent.models import PaymentReport, RentPeriod
 
 MAX_DELIVERY_ATTEMPTS = 5
 # The fifth failed send is terminal, so only the first four failures schedule delays.
@@ -21,19 +25,68 @@ RETRY_DELAYS = tuple(
     timedelta(minutes=minutes) for minutes in (1, 5, 30, 120)
 )
 LINE_RETRY_WINDOW = timedelta(hours=24)
-PAYMENT_MESSAGE_TEXT = {
-    "payment.reported": "房客已回報本期租金付款，請登入查看並確認。",
-    "payment.confirmed": "房東已確認收到本期租金。",
-    "payment.returned": "房東已退回本期付款回報，請登入查看並重新處理。",
-}
-
-
 def build_delivery_messages(delivery):
     try:
-        text = PAYMENT_MESSAGE_TEXT[delivery.event_type]
-    except KeyError as error:
-        raise PermanentLineError("unsupported_event_type") from error
-    return [{"type": "text", "text": text}]
+        payload = delivery.payload
+        if delivery.event_type in {"rent.due", "rent.overdue"}:
+            period = RentPeriod.objects.select_related(
+                "lease__property"
+            ).get(
+                pk=payload["period_id"],
+                lease_id=payload["lease_id"],
+            )
+            message = build_rent_message(
+                event_type=delivery.event_type,
+                period=period,
+            )
+        elif delivery.event_type in {
+            "payment.reported",
+            "payment.confirmed",
+            "payment.returned",
+        }:
+            report = PaymentReport.objects.select_related(
+                "period__lease__property"
+            ).get(
+                pk=payload["report_id"],
+                period_id=payload["period_id"],
+                period__lease_id=payload["lease_id"],
+            )
+            message = build_rent_message(
+                event_type=delivery.event_type,
+                report=report,
+            )
+        elif delivery.event_type == "payment.offline_recorded":
+            period = RentPeriod.objects.select_related(
+                "lease__property"
+            ).get(
+                pk=payload["period_id"],
+                lease_id=payload["lease_id"],
+            )
+            message = build_rent_message(
+                event_type=delivery.event_type,
+                period=period,
+            )
+        elif delivery.event_type == "lease.expiring":
+            lease = Lease.objects.select_related("property").get(
+                pk=payload["lease_id"]
+            )
+            message = build_lease_expiry_message(
+                lease=lease,
+                days_remaining=int(payload["days_remaining"]),
+            )
+        else:
+            raise ValueError("Unsupported event type.")
+    except (
+        KeyError,
+        TypeError,
+        ValueError,
+        ValidationError,
+        Lease.DoesNotExist,
+        PaymentReport.DoesNotExist,
+        RentPeriod.DoesNotExist,
+    ) as error:
+        raise PermanentLineError("notification_target_missing") from error
+    return [message]
 
 
 def _retry_key(delivery_id):
