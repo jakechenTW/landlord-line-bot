@@ -3,7 +3,7 @@
 import json
 import time
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import quote, urlsplit
@@ -51,6 +51,16 @@ MANAGED_MENU_NAMES = {
 
 class RichMenuAliasCreationError(PermanentLineError):
     """LINE rejected alias creation with its documented HTTP 400."""
+
+
+class RichMenuCooldownError(TemporaryLineError):
+    """Provisioning must resume in a fresh task after a durable cooldown."""
+
+    def __init__(self, retry_after):
+        if not isinstance(retry_after, datetime) or timezone.is_naive(retry_after):
+            raise ValueError("aware_retry_after_required")
+        self.retry_after = retry_after
+        super().__init__("create_cooldown")
 
 
 class RichMenuIds(NamedTuple):
@@ -411,7 +421,7 @@ def _create_owned_candidate(spec, claim):
         if retry_after is None:
             retry_after = now + CREATE_RETRY_COOLDOWN
         if now < retry_after:
-            error = TemporaryLineError("create_cooldown")
+            error = RichMenuCooldownError(retry_after)
             _record_failure(
                 claim,
                 state=RichMenuProvisioningSlot.State.UNKNOWN,

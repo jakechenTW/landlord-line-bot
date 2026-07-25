@@ -1,17 +1,22 @@
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from threading import Event, Lock
 from uuid import uuid4
 
 import pytest
 from django.db import close_old_connections, connection
+from django.utils import timezone
 
+from apps.accounts import tasks as account_tasks
 from apps.accounts.services.rich_menu_assignment import (
     assign_rich_menu,
     schedule_rich_menu_assignment,
 )
 from apps.accounts.tasks import sync_rich_menu_for_user
 from apps.leases.models import Lease, LeaseMember, Property
+from apps.linebot import rich_menus as rich_menu_module
+from apps.linebot.client import LineConfigurationError, TemporaryLineError
+from apps.linebot.models import RichMenuProvisioningSlot
 from apps.linebot.provisioning import acquire_provisioning_claim
 from apps.linebot.rich_menus import (
     MENU_SPECS,
@@ -126,6 +131,216 @@ def test_sync_task_missing_user_is_terminal(monkeypatch):
     )
 
     assert sync_rich_menu_for_user(str(uuid4())) == "missing"
+
+
+def test_cooldown_error_requires_an_aware_timestamp():
+    with pytest.raises(ValueError, match="aware_retry_after_required"):
+        rich_menu_module.RichMenuCooldownError(datetime(2026, 7, 25, 12))
+
+
+def test_cooldown_countdown_uses_ceiling_and_one_second_minimum():
+    now = datetime(2026, 7, 25, 12, tzinfo=UTC)
+
+    assert (
+        account_tasks._cooldown_countdown(
+            now + timedelta(seconds=5.1),
+            now=now,
+        )
+        == 6
+    )
+    assert account_tasks._cooldown_countdown(now, now=now) == 1
+
+
+@pytest.mark.django_db
+def test_sync_task_schedules_one_fresh_task_at_exact_cooldown(
+    assignment_user,
+    monkeypatch,
+):
+    now = timezone.now()
+    scheduled = []
+    monkeypatch.setattr(timezone, "now", lambda: now)
+    monkeypatch.setattr(
+        "apps.accounts.tasks.assign_rich_menu",
+        lambda **_kwargs: (_ for _ in ()).throw(
+            rich_menu_module.RichMenuCooldownError(now + timedelta(seconds=5.1))
+        ),
+    )
+    monkeypatch.setattr(
+        sync_rich_menu_for_user,
+        "apply_async",
+        lambda **kwargs: scheduled.append(kwargs),
+    )
+
+    assert (
+        sync_rich_menu_for_user.run.__wrapped__(str(assignment_user.id)) == "cooldown_scheduled:6"
+    )
+    assert scheduled == [
+        {
+            "args": [str(assignment_user.id)],
+            "countdown": 6,
+        }
+    ]
+
+
+@pytest.mark.django_db
+def test_early_cooldown_execution_reschedules_remaining_delay(
+    assignment_user,
+    monkeypatch,
+):
+    now = [timezone.now()]
+    retry_after = now[0] + timedelta(seconds=10)
+    scheduled = []
+    monkeypatch.setattr(timezone, "now", lambda: now[0])
+    monkeypatch.setattr(
+        "apps.accounts.tasks.assign_rich_menu",
+        lambda **_kwargs: (_ for _ in ()).throw(
+            rich_menu_module.RichMenuCooldownError(retry_after)
+        ),
+    )
+    monkeypatch.setattr(
+        sync_rich_menu_for_user,
+        "apply_async",
+        lambda **kwargs: scheduled.append(kwargs),
+    )
+
+    assert (
+        sync_rich_menu_for_user.run.__wrapped__(str(assignment_user.id)) == "cooldown_scheduled:10"
+    )
+    now[0] += timedelta(seconds=4.2)
+    assert (
+        sync_rich_menu_for_user.run.__wrapped__(str(assignment_user.id)) == "cooldown_scheduled:6"
+    )
+    assert [call["countdown"] for call in scheduled] == [10, 6]
+
+
+@pytest.mark.django_db
+def test_cooldown_scheduling_failure_is_a_generic_temporary_error(
+    assignment_user,
+    monkeypatch,
+):
+    now = timezone.now()
+    monkeypatch.setattr(
+        "apps.accounts.tasks.assign_rich_menu",
+        lambda **_kwargs: (_ for _ in ()).throw(
+            rich_menu_module.RichMenuCooldownError(now + timedelta(minutes=1))
+        ),
+    )
+    monkeypatch.setattr(
+        sync_rich_menu_for_user,
+        "apply_async",
+        lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("broker secret")),
+    )
+
+    with pytest.raises(TemporaryLineError) as raised:
+        sync_rich_menu_for_user.run.__wrapped__(str(assignment_user.id))
+
+    assert str(raised.value) == "cooldown_schedule_failed"
+    assert "broker secret" not in str(raised.value)
+
+
+@pytest.mark.django_db
+def test_fresh_task_recovers_after_cooldown_without_another_domain_event(
+    assignment_user,
+    settings,
+    monkeypatch,
+):
+    _membership(
+        user=assignment_user,
+        role=LeaseMember.Role.LANDLORD,
+        suffix="cooldown-wakeup",
+    )
+    settings.LINE_CHANNEL_ACCESS_TOKEN = "token"
+    settings.PUBLIC_BASE_URL = "https://rent.example.test"
+    now = [timezone.now()]
+    retry_after = now[0] + timedelta(seconds=5.1)
+    landlord_slot = RichMenuProvisioningSlot.objects.create(
+        role="landlord",
+        version=1,
+        state=RichMenuProvisioningSlot.State.UNKNOWN,
+        create_attempts=3,
+        create_retry_after=retry_after,
+    )
+    for role in ("tenant", "combined"):
+        RichMenuProvisioningSlot.objects.create(
+            role=role,
+            version=1,
+            state=RichMenuProvisioningSlot.State.READY,
+            rich_menu_id=f"ready-{role}",
+            reconcile_after=now[0] + timedelta(hours=1),
+        )
+    aliases = {
+        RICH_MENU_ALIASES["landlord"]: None,
+        RICH_MENU_ALIASES["tenant"]: "ready-tenant",
+        RICH_MENU_ALIASES["combined"]: "ready-combined",
+    }
+    remote = []
+    creates = []
+    scheduled = []
+    linked = []
+    monkeypatch.setattr(timezone, "now", lambda: now[0])
+    monkeypatch.setattr(
+        "apps.linebot.rich_menus.get_rich_menu_alias",
+        lambda alias: aliases[alias],
+    )
+    monkeypatch.setattr(
+        "apps.linebot.rich_menus.list_rich_menus",
+        lambda: list(remote),
+    )
+
+    def create(payload):
+        creates.append(payload["name"])
+        remote.append(RichMenuSummary("healthy-candidate", payload["name"]))
+        return "healthy-candidate"
+
+    monkeypatch.setattr("apps.linebot.rich_menus.create_rich_menu", create)
+    monkeypatch.setattr(
+        "apps.linebot.rich_menus.rich_menu_image_exists",
+        lambda _menu_id: True,
+    )
+    monkeypatch.setattr(
+        "apps.linebot.rich_menus.create_rich_menu_alias",
+        lambda *, alias, rich_menu_id: aliases.__setitem__(alias, rich_menu_id),
+    )
+    monkeypatch.setattr(
+        sync_rich_menu_for_user,
+        "apply_async",
+        lambda **kwargs: scheduled.append(kwargs),
+    )
+    monkeypatch.setattr(
+        "apps.accounts.services.rich_menu_assignment.link_rich_menu",
+        lambda **kwargs: linked.append(kwargs),
+    )
+
+    assert (
+        sync_rich_menu_for_user.run.__wrapped__(str(assignment_user.id)) == "cooldown_scheduled:6"
+    )
+    assert creates == []
+    assert scheduled == [
+        {
+            "args": [str(assignment_user.id)],
+            "countdown": 6,
+        }
+    ]
+
+    now[0] = retry_after
+    assert sync_rich_menu_for_user.run.__wrapped__(*scheduled[0]["args"]) == "healthy-candidate"
+    landlord_slot.refresh_from_db()
+    assert creates == [landlord_slot.managed_name]
+    assert linked == [
+        {
+            "line_subject": assignment_user.line_subject,
+            "rich_menu_id": "healthy-candidate",
+        }
+    ]
+    assert len(scheduled) == 1
+
+
+def test_sync_task_keeps_generic_autoretry_bounded():
+    assert sync_rich_menu_for_user.autoretry_for == (
+        TemporaryLineError,
+        LineConfigurationError,
+    )
+    assert sync_rich_menu_for_user.retry_kwargs == {"max_retries": 5}
 
 
 @pytest.mark.django_db

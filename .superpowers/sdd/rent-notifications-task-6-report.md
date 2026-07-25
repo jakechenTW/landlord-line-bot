@@ -351,3 +351,96 @@ git diff --check
 The six skips remain PostgreSQL-only concurrency coverage under local SQLite
 settings. Migration `0002` is included; dependencies and lockfile are
 unchanged.
+
+## Fourth formal re-review fix
+
+The fourth controller review found that Celery's five exponential autoretries
+could finish within roughly 31 seconds, long before the durable 15-minute
+create cooldown. Without another login, invitation, or membership event, a
+role could therefore remain dormant after the quick retry chain ended.
+
+Rich Menu provisioning now raises
+`RichMenuCooldownError(TemporaryLineError)` when exact-token recovery is empty
+and the persisted `create_retry_after` is still in the future. The subtype
+validates and carries a timezone-aware timestamp while exposing only the fixed
+`create_cooldown` code.
+
+`sync_rich_menu_for_user` catches only this subtype and schedules a fresh copy
+of itself with:
+
+```text
+countdown = ceil(max(1 second, retry_after - current time))
+```
+
+The successful task result is the fixed
+`cooldown_scheduled:<seconds>` string. A fresh Celery message starts with a
+new retry count, so each outage window can use the normal bounded quick
+retries before scheduling its next durable wake-up. If delivery occurs early,
+the slot remains authoritative: no create occurs and a new message is
+scheduled for the remaining ceiling delay.
+
+Scheduling failure is converted to
+`TemporaryLineError("cooldown_schedule_failed")` without leaking broker
+details, allowing the existing bounded autoretry policy to retry publication.
+Generic temporary and configuration failures still use exactly
+`max_retries=5`. Duplicate delayed messages after crash/redelivery are
+acceptable because the existing claim, alias, UUID-token ownership, and
+cleanup logic converge.
+
+Fourth-review RED evidence:
+
+```text
+6 failed, 10 deselected
+# No cooldown subtype/countdown helper; the task did not schedule a fresh
+# invocation, and real pre-cooldown provisioning raised the generic temporary
+# error directly.
+```
+
+Fourth-review focused GREEN:
+
+```text
+uv run pytest tests/accounts/test_rich_menu_assignment.py \
+  -k "cooldown_error or cooldown_countdown or schedules_one_fresh or \
+  early_cooldown or scheduling_failure or fresh_task_recovers" -q
+6 passed, 10 deselected in 0.26s
+
+uv run pytest tests/linebot tests/accounts/test_rich_menu_assignment.py -q
+106 passed, 2 skipped in 1.85s
+
+uv run ruff check apps/accounts/tasks.py apps/linebot/rich_menus.py \
+  tests/accounts/test_rich_menu_assignment.py
+All checks passed!
+```
+
+Coverage verifies exact ceiling and one-second minimum countdowns, one normal
+delayed publication, early re-scheduling with zero create, a captured fresh
+task completing after cooldown without a domain event, broker-failure
+classification, timezone-aware metadata, and unchanged bounded generic retry
+configuration.
+
+Fourth-review final verification:
+
+```text
+uv run pytest -q
+440 passed, 6 skipped in 6.30s
+
+uv run ruff check .
+All checks passed!
+
+DJANGO_SETTINGS_MODULE=config.settings.test uv run python manage.py check
+System check identified no issues (0 silenced).
+
+DJANGO_SETTINGS_MODULE=config.settings.test uv run python manage.py \
+  makemigrations --check --dry-run
+No changes detected
+
+uv lock --check
+Resolved 75 packages in 5ms
+
+git diff --check
+(exit 0, no output)
+```
+
+The six skips remain PostgreSQL-only concurrency coverage under local SQLite
+settings. No schema, dependency, or lockfile changes were required for this
+fix.
