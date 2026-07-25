@@ -72,3 +72,69 @@ def test_ci_actions_use_stable_major_versions():
 
     assert actions
     assert all(re.fullmatch(r"[^@]+@v[1-9][0-9]*", action) for action in actions)
+
+
+def test_release_trigger_permissions_and_dependency_chain():
+    workflow = load_workflow("release.yml")
+    jobs = workflow["jobs"]
+
+    assert workflow["on"] == {"push": {"tags": ["v*.*.*"]}}
+    assert workflow["permissions"] == {"contents": "read"}
+    assert workflow["concurrency"]["cancel-in-progress"] == "false"
+    assert jobs["quality"]["needs"] == ["validate-tag"]
+    assert jobs["quality"]["uses"] == "./.github/workflows/_quality.yml"
+    assert jobs["image"]["needs"] == ["validate-tag", "quality"]
+    assert jobs["image"]["permissions"] == {
+        "contents": "read",
+        "packages": "write",
+    }
+    assert jobs["github-release"]["needs"] == ["image"]
+    assert jobs["github-release"]["permissions"] == {"contents": "write"}
+    assert jobs["image"]["outputs"]["digest"] == "${{ steps.build.outputs.digest }}"
+
+
+def test_release_revalidates_source_and_publishes_multi_platform_image():
+    workflow = load_workflow("release.yml")
+    jobs = workflow["jobs"]
+
+    assert "GITHUB_REF_NAME" in job_commands(jobs["validate-tag"])
+
+    image_steps = jobs["image"]["steps"]
+    login = next(step for step in image_steps if step.get("uses") == "docker/login-action@v4")
+    assert login["with"]["registry"] == "ghcr.io"
+    assert login["with"]["password"] == "${{ secrets.GITHUB_TOKEN }}"
+
+    metadata = next(
+        step for step in image_steps if step.get("uses") == "docker/metadata-action@v6"
+    )
+    tags = metadata["with"]["tags"]
+    assert "type=semver,pattern={{version}}" in tags
+    assert "type=semver,pattern={{major}}.{{minor}}" in tags
+    assert "type=semver,pattern={{major}}" in tags
+    assert "type=sha,format=long" in tags
+    assert "type=raw,value=latest" in tags
+
+    build = next(
+        step for step in image_steps if step.get("uses") == "docker/build-push-action@v7"
+    )
+    assert build["with"]["platforms"] == "linux/amd64,linux/arm64"
+    assert build["with"]["push"] == "true"
+    assert "ghcr.io/${{ github.repository }}" in metadata["with"]["images"]
+
+
+def test_release_is_created_last_with_generated_notes_and_digest():
+    workflow = load_workflow("release.yml")
+    command = job_commands(workflow["jobs"]["github-release"])
+
+    assert "gh release create" in command
+    assert "--verify-tag" in command
+    assert "--generate-notes" in command
+    assert "--prerelease" in command
+    assert "needs.image.outputs.digest" in str(workflow["jobs"]["github-release"])
+
+
+def test_release_actions_use_stable_major_versions():
+    workflow = load_workflow("release.yml")
+
+    assert used_actions(workflow)
+    assert all(re.fullmatch(r"[^@]+@v[1-9][0-9]*", action) for action in used_actions(workflow))
