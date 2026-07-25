@@ -1,0 +1,74 @@
+from pathlib import Path
+import re
+
+import yaml
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+WORKFLOW_ROOT = PROJECT_ROOT / ".github" / "workflows"
+
+
+def load_workflow(name: str) -> dict[str, object]:
+    return yaml.load(
+        (WORKFLOW_ROOT / name).read_text(),
+        Loader=yaml.BaseLoader,
+    )
+
+
+def job_commands(job: dict[str, object]) -> str:
+    steps = job["steps"]
+    return "\n".join(step.get("run", "") for step in steps)
+
+
+def used_actions(workflow: dict[str, object]) -> set[str]:
+    return {
+        step["uses"]
+        for job in workflow["jobs"].values()
+        for step in job.get("steps", [])
+        if "uses" in step
+    }
+
+
+def test_ci_triggers_and_permissions_are_read_only():
+    workflow = load_workflow("ci.yml")
+
+    assert workflow["on"]["pull_request"] == {}
+    assert workflow["on"]["push"]["branches"] == ["main"]
+    assert workflow["permissions"] == {"contents": "read"}
+    assert workflow["concurrency"]["cancel-in-progress"] == "true"
+
+
+def test_ci_runs_all_language_and_container_checks():
+    quality = load_workflow("_quality.yml")
+    jobs = quality["jobs"]
+
+    python_commands = job_commands(jobs["python"])
+    assert "uv sync --frozen" in python_commands
+    assert "uv run ruff check ." in python_commands
+    assert "uv run mypy ." in python_commands
+    assert "uv run pytest" in python_commands
+
+    frontend_commands = job_commands(jobs["frontend"])
+    assert "npm ci" in frontend_commands
+    assert "npm test" in frontend_commands
+    assert "npm run typecheck" in frontend_commands
+    assert "npm run build" in frontend_commands
+    assert "git diff --exit-code -- static/dist/liff.js" in frontend_commands
+
+    workflow = load_workflow("ci.yml")
+    assert workflow["jobs"]["quality"]["uses"] == "./.github/workflows/_quality.yml"
+    assert workflow["jobs"]["container"]["needs"] == ["quality"]
+    build_step = next(
+        step
+        for step in workflow["jobs"]["container"]["steps"]
+        if step.get("uses") == "docker/build-push-action@v7"
+    )
+    assert build_step["with"]["push"] == "false"
+
+
+def test_ci_actions_use_stable_major_versions():
+    workflows = (load_workflow("_quality.yml"), load_workflow("ci.yml"))
+    actions = set().union(*(used_actions(workflow) for workflow in workflows))
+
+    assert actions
+    assert all(re.fullmatch(r"[^@]+@v[1-9][0-9]*", action) for action in actions)
