@@ -45,7 +45,6 @@ def store_private_file(*, key: str, content: BinaryIO, content_type: str) -> Sto
         Key=key,
         Body=body,
         ContentType=content_type,
-        ACL="private",
         ServerSideEncryption="AES256",
     )
     return StoredObject(

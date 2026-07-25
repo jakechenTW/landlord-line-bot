@@ -61,11 +61,24 @@ def test_private_file_round_trip(private_storage, settings):
 
 def test_stored_object_is_private_and_encrypted(private_storage, settings):
     key = "leases/lease-1/source.pdf"
+    content = b"%PDF-test"
 
-    store_private_file(
-        key=key,
-        content=BytesIO(b"%PDF-test"),
-        content_type="application/pdf",
+    with (
+        patch("apps.documents.storage.s3_client", return_value=private_storage),
+        patch.object(private_storage, "put_object", wraps=private_storage.put_object) as put_object,
+    ):
+        store_private_file(
+            key=key,
+            content=BytesIO(content),
+            content_type="application/pdf",
+        )
+
+    put_object.assert_called_once_with(
+        Bucket=settings.PRIVATE_FILES_BUCKET,
+        Key=key,
+        Body=content,
+        ContentType="application/pdf",
+        ServerSideEncryption="AES256",
     )
 
     stored = private_storage.get_object(Bucket=settings.PRIVATE_FILES_BUCKET, Key=key)
