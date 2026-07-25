@@ -9,7 +9,13 @@ from django.utils import timezone
 
 from apps.documents.storage import StoredObject
 from apps.leases.models import Lease, LeaseMember, Property
-from apps.rent.models import PaymentProofStaging, RentPeriod, RentSchedule
+from apps.rent.models import (
+    PaymentProofStaging,
+    PaymentReport,
+    RentPeriod,
+    RentSchedule,
+    _permit_payment_report_transition,
+)
 from apps.rent.services.payments import (
     MAX_PROOF_FINALIZE_ATTEMPTS,
     finalize_payment_proof,
@@ -215,6 +221,190 @@ def test_read_only_lease_discards_staging_without_upload_or_retry(
     report.refresh_from_db()
     assert not PaymentProofStaging.objects.filter(pk=staging.id).exists()
     assert report.proof_storage_key == ""
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("status", [Lease.Status.ENDED, Lease.Status.CANCELLED])
+def test_ambiguous_upload_is_cleaned_again_when_lease_becomes_read_only(
+    payment_context,
+    monkeypatch,
+    status,
+):
+    period, users = payment_context
+    report_payment(
+        period=period,
+        actor=users["tenant"],
+        note="附證明",
+        proof_file=_proof(),
+    )
+    staging = PaymentProofStaging.objects.get()
+    objects = set()
+    cleanup_calls = []
+
+    def store_then_raise(*, key, **_kwargs):
+        objects.add(key)
+        raise RuntimeError("PUT response was lost")
+
+    def cleanup(*, key):
+        cleanup_calls.append(key)
+        if len(cleanup_calls) == 1:
+            raise RuntimeError("cleanup temporarily unavailable")
+        objects.discard(key)
+
+    monkeypatch.setattr(
+        "apps.rent.services.payments.store_private_file",
+        store_then_raise,
+    )
+    monkeypatch.setattr(
+        "apps.rent.services.payments.delete_private_file",
+        cleanup,
+    )
+
+    assert finalize_payment_proof(staging_id=staging.id) == "retry_scheduled"
+    assert objects == {staging.storage_key}
+
+    Lease.objects.filter(pk=period.lease_id).update(status=status)
+    PaymentProofStaging.objects.filter(pk=staging.id).update(
+        next_attempt_at=timezone.now() - timedelta(seconds=1)
+    )
+
+    assert finalize_payment_proof(staging_id=staging.id) == "discarded"
+    assert cleanup_calls == [staging.storage_key, staging.storage_key]
+    assert objects == set()
+    assert not PaymentProofStaging.objects.filter(pk=staging.id).exists()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("terminal_reason", ["expired", "attempt_limit"])
+def test_expired_or_attempt_limited_staging_cleans_known_storage_key(
+    payment_context,
+    monkeypatch,
+    terminal_reason,
+):
+    period, users = payment_context
+    report_payment(
+        period=period,
+        actor=users["tenant"],
+        note="附證明",
+        proof_file=_proof(),
+    )
+    staging = PaymentProofStaging.objects.get()
+    if terminal_reason == "expired":
+        staging.expires_at = timezone.now() - timedelta(seconds=1)
+        staging.save(update_fields=["expires_at"])
+    else:
+        staging.attempts = MAX_PROOF_FINALIZE_ATTEMPTS
+        staging.save(update_fields=["attempts"])
+    deleted = []
+    monkeypatch.setattr(
+        "apps.rent.services.payments.delete_private_file",
+        lambda *, key: deleted.append(key),
+    )
+
+    assert finalize_payment_proof(staging_id=staging.id) == "discarded"
+    assert deleted == [staging.storage_key]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("failure_phase", ["decrypt", "upload"])
+def test_decrypt_or_upload_terminal_failure_cleans_known_storage_key(
+    payment_context,
+    monkeypatch,
+    failure_phase,
+):
+    period, users = payment_context
+    report_payment(
+        period=period,
+        actor=users["tenant"],
+        note="附證明",
+        proof_file=_proof(),
+    )
+    staging = PaymentProofStaging.objects.get()
+    staging.attempts = MAX_PROOF_FINALIZE_ATTEMPTS - 1
+    staging.next_attempt_at = timezone.now() - timedelta(seconds=1)
+    if failure_phase == "decrypt":
+        ciphertext = bytearray(staging.ciphertext)
+        ciphertext[-1] ^= 1
+        staging.ciphertext = bytes(ciphertext)
+        staging.save(
+            update_fields=["attempts", "next_attempt_at", "ciphertext"]
+        )
+        monkeypatch.setattr(
+            "apps.rent.services.payments.store_private_file",
+            lambda **_kwargs: pytest.fail("upload must not be attempted"),
+        )
+    else:
+        staging.save(update_fields=["attempts", "next_attempt_at"])
+        monkeypatch.setattr(
+            "apps.rent.services.payments.store_private_file",
+            lambda **_kwargs: (_ for _ in ()).throw(
+                RuntimeError("ambiguous PUT failure")
+            ),
+        )
+    deleted = []
+    monkeypatch.setattr(
+        "apps.rent.services.payments.delete_private_file",
+        lambda *, key: deleted.append(key),
+    )
+
+    assert finalize_payment_proof(staging_id=staging.id) == "discarded"
+    assert deleted == [staging.storage_key]
+
+
+@pytest.mark.django_db
+def test_terminal_cleanup_failure_does_not_change_sanitized_outcome(
+    payment_context,
+    monkeypatch,
+):
+    period, users = payment_context
+    report_payment(
+        period=period,
+        actor=users["tenant"],
+        note="附證明",
+        proof_file=_proof(),
+    )
+    staging = PaymentProofStaging.objects.get()
+    staging.expires_at = timezone.now() - timedelta(seconds=1)
+    staging.save(update_fields=["expires_at"])
+    monkeypatch.setattr(
+        "apps.rent.services.payments.delete_private_file",
+        lambda **_kwargs: (_ for _ in ()).throw(
+            RuntimeError("sensitive cleanup failure")
+        ),
+    )
+
+    assert finalize_payment_proof(staging_id=staging.id) == "discarded"
+    assert not PaymentProofStaging.objects.filter(pk=staging.id).exists()
+
+
+@pytest.mark.django_db
+def test_terminal_cleanup_preserves_key_attached_to_fresh_payment_report(
+    payment_context,
+    monkeypatch,
+):
+    period, users = payment_context
+    report = report_payment(
+        period=period,
+        actor=users["tenant"],
+        note="附證明",
+        proof_file=_proof(),
+    )
+    staging = PaymentProofStaging.objects.get()
+    report.proof_storage_key = staging.storage_key
+    report.proof_content_type = staging.content_type
+    report.proof_size = staging.size
+    report.proof_sha256 = staging.sha256
+    with _permit_payment_report_transition(PaymentReport.PROOF_OPERATION):
+        report.save(update_fields=PaymentReport.PROOF_FIELDS)
+    staging.expires_at = timezone.now() - timedelta(seconds=1)
+    staging.save(update_fields=["expires_at"])
+    monkeypatch.setattr(
+        "apps.rent.services.payments.delete_private_file",
+        lambda **_kwargs: pytest.fail("attached proof must not be deleted"),
+    )
+
+    assert finalize_payment_proof(staging_id=staging.id) == "discarded"
+    assert not PaymentProofStaging.objects.filter(pk=staging.id).exists()
 
 
 @pytest.mark.django_db

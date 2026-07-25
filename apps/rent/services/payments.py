@@ -212,6 +212,23 @@ def _retry_delay(attempts):
     return min(timedelta(minutes=2 ** (attempts - 1)), MAX_PROOF_RETRY_DELAY)
 
 
+def _best_effort_cleanup_staged_proof(*, storage_key):
+    try:
+        if PaymentReport.objects.filter(
+            proof_storage_key=storage_key
+        ).exists():
+            return
+        delete_private_file(key=storage_key)
+    except Exception:
+        pass
+
+
+def _discard_staging(staging):
+    _best_effort_cleanup_staged_proof(storage_key=staging.storage_key)
+    staging.delete()
+    return "discarded"
+
+
 def _record_staging_failure(*, staging_id, outcome, now):
     with transaction.atomic():
         staging = PaymentProofStaging.objects.select_for_update().filter(
@@ -224,8 +241,7 @@ def _record_staging_failure(*, staging_id, outcome, now):
             staging.attempts >= MAX_PROOF_FINALIZE_ATTEMPTS
             or staging.expires_at <= now
         ):
-            staging.delete()
-            return "discarded"
+            return _discard_staging(staging)
         staging.last_error = outcome
         staging.next_attempt_at = now + _retry_delay(staging.attempts)
         staging.save(
@@ -235,7 +251,7 @@ def _record_staging_failure(*, staging_id, outcome, now):
 
 
 def finalize_payment_proof(*, staging_id):
-    stored = None
+    staging_storage_key = None
     now = timezone.now()
     try:
         with transaction.atomic():
@@ -247,12 +263,12 @@ def finalize_payment_proof(*, staging_id):
             )
             if staging is None:
                 return "missing"
+            staging_storage_key = staging.storage_key
             if (
                 staging.expires_at <= now
                 or staging.attempts >= MAX_PROOF_FINALIZE_ATTEMPTS
             ):
-                staging.delete()
-                return "discarded"
+                return _discard_staging(staging)
             if staging.next_attempt_at > now:
                 return "not_due"
             report = staging.report
@@ -262,8 +278,7 @@ def finalize_payment_proof(*, staging_id):
             try:
                 require_mutable_lease(locked_lease)
             except LeaseReadOnly:
-                staging.delete()
-                return "discarded"
+                return _discard_staging(staging)
             if report.proof_storage_key:
                 if (
                     report.proof_storage_key == staging.storage_key
@@ -283,8 +298,7 @@ def finalize_payment_proof(*, staging_id):
                     staging.attempts >= MAX_PROOF_FINALIZE_ATTEMPTS
                     or staging.expires_at <= now
                 ):
-                    staging.delete()
-                    return "discarded"
+                    return _discard_staging(staging)
                 staging.last_error = "decrypt_failed"
                 staging.next_attempt_at = now + _retry_delay(staging.attempts)
                 staging.save(
@@ -304,8 +318,10 @@ def finalize_payment_proof(*, staging_id):
                     staging.attempts >= MAX_PROOF_FINALIZE_ATTEMPTS
                     or staging.expires_at <= now
                 ):
-                    staging.delete()
-                    return "discarded"
+                    return _discard_staging(staging)
+                _best_effort_cleanup_staged_proof(
+                    storage_key=staging.storage_key
+                )
                 staging.last_error = "upload_failed"
                 staging.next_attempt_at = now + _retry_delay(staging.attempts)
                 staging.save(
@@ -330,11 +346,10 @@ def finalize_payment_proof(*, staging_id):
             staging.delete()
         return "finalized"
     except Exception:
-        if stored is not None:
-            try:
-                delete_private_file(key=stored.key)
-            except Exception:
-                pass
+        if staging_storage_key is not None:
+            _best_effort_cleanup_staged_proof(
+                storage_key=staging_storage_key
+            )
         return _record_staging_failure(
             staging_id=staging_id,
             outcome="finalize_failed",
