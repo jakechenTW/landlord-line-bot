@@ -113,6 +113,42 @@ def test_lease_expiry_message_has_property_days_and_https_action(message_setup):
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://rent.example.test?tenant=one",
+        "https://rent.example.test#rent",
+        "https://user:password@rent.example.test",
+        "https://rent.example.test:not-a-port",
+        "https://rent.example.test:70000",
+    ],
+)
+def test_rent_message_rejects_unsafe_public_base_url(
+    message_setup,
+    settings,
+    base_url,
+):
+    _lease, period, _landlord, _tenant = message_setup
+    settings.PUBLIC_BASE_URL = base_url
+
+    with pytest.raises(ValueError, match="absolute HTTPS URL"):
+        build_rent_message(event_type="rent.due", period=period)
+
+
+@pytest.mark.django_db
+def test_rent_message_preserves_valid_public_base_path(message_setup, settings):
+    lease, period, _landlord, _tenant = message_setup
+    settings.PUBLIC_BASE_URL = "https://rent.example.test/tenant-one/"
+
+    message = build_rent_message(event_type="rent.due", period=period)
+
+    action = message["contents"]["footer"]["contents"][0]["action"]
+    assert action["uri"] == (
+        f"https://rent.example.test/tenant-one/app/leases/{lease.id}/rent"
+    )
+
+
+@pytest.mark.django_db
 def test_delivery_dispatches_by_constrained_period_lookup(message_setup, monkeypatch):
     lease, period, _landlord, tenant = message_setup
     monkeypatch.setattr(

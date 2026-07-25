@@ -148,6 +148,11 @@ def test_maintenance_message_renders_every_status_in_traditional_chinese(
         "rent.example.test",
         "https:///missing-host",
         "https://user@",
+        "https://user:password@rent.example.test",
+        "https://rent.example.test?tenant=one",
+        "https://rent.example.test#maintenance",
+        "https://rent.example.test:not-a-port",
+        "https://rent.example.test:70000",
         "",
     ],
 )
@@ -164,6 +169,26 @@ def test_maintenance_message_rejects_non_https_public_base_url(
             event_type="maintenance.created",
             actor=maintenance_request.created_by,
         )
+
+
+@pytest.mark.django_db
+def test_maintenance_message_preserves_valid_public_base_path(
+    maintenance_request,
+    settings,
+):
+    settings.PUBLIC_BASE_URL = "https://rent.example.test/tenant-one/"
+
+    message = build_maintenance_message(
+        request=maintenance_request,
+        event_type="maintenance.created",
+        actor=maintenance_request.created_by,
+    )
+
+    action = message["contents"]["footer"]["contents"][0]["action"]
+    assert action["uri"] == (
+        "https://rent.example.test/tenant-one/app/maintenance/"
+        f"{maintenance_request.id}"
+    )
 
 
 @pytest.mark.django_db

@@ -1,7 +1,4 @@
-from urllib.parse import urlsplit
-
-from django.conf import settings
-
+from apps.linebot.urls import public_app_url
 
 EVENT_LABELS = {
     "rent.due": ("租金提醒", "待繳"),
@@ -14,11 +11,7 @@ EVENT_LABELS = {
 
 
 def _rent_url(*, lease_id):
-    base_url = settings.PUBLIC_BASE_URL.strip().rstrip("/")
-    parsed = urlsplit(base_url)
-    if parsed.scheme != "https" or not parsed.netloc:
-        raise ValueError("PUBLIC_BASE_URL must be an absolute HTTPS URL.")
-    return f"{base_url}/app/leases/{lease_id}/rent"
+    return public_app_url(path=f"/app/leases/{lease_id}/rent")
 
 
 def _text(value, *, weight=None, size=None):

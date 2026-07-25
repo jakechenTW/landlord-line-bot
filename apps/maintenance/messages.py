@@ -1,7 +1,4 @@
-from urllib.parse import urlsplit
-
-from django.conf import settings
-
+from apps.linebot.urls import public_app_url
 from apps.maintenance.models import MaintenanceRequest
 
 
@@ -22,11 +19,7 @@ STATUS_LABELS = {
 
 
 def _maintenance_url(*, request_id):
-    base_url = settings.PUBLIC_BASE_URL.strip().rstrip("/")
-    parsed = urlsplit(base_url)
-    if parsed.scheme != "https" or not parsed.hostname:
-        raise ValueError("PUBLIC_BASE_URL must be an absolute HTTPS URL.")
-    return f"{base_url}/app/maintenance/{request_id}"
+    return public_app_url(path=f"/app/maintenance/{request_id}")
 
 
 def _text(value, *, weight=None, size=None):
