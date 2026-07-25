@@ -9,7 +9,8 @@ from django.utils import timezone
 
 from apps.documents.storage import StoredObject
 from apps.leases.contracts.registry import DEFAULT_TEMPLATE_VERSION, TEMPLATES
-from apps.leases.models import LeaseDocument, LeaseMember
+from apps.leases.middleware import LeaseReadOnly
+from apps.leases.models import Lease, LeaseDocument, LeaseMember
 from apps.leases.services.contract_generation import generate_contract
 from apps.leases.services.documents import add_lease_document
 from apps.leases.services.leases import create_lease
@@ -135,6 +136,27 @@ def test_generation_delegates_to_immutable_document_creation_service(
     assert captured_pdf["template_version"] == "tw-residential-2024-07"
     assert captured_pdf["file"].name == "residential-lease-tw-residential-2024-07.pdf"
     assert captured_pdf["file"].content_type == "application/pdf"
+
+
+@pytest.mark.parametrize("status", [Lease.Status.ENDED, Lease.Status.CANCELLED])
+def test_read_only_lease_rejects_generation_before_template_or_pdf_work(
+    landlord,
+    lease,
+    status,
+    monkeypatch,
+):
+    Lease.objects.filter(pk=lease.pk).update(status=status)
+    monkeypatch.setattr(
+        "apps.leases.services.contract_generation.render_to_string",
+        lambda *_args, **_kwargs: pytest.fail("template must not render"),
+    )
+    monkeypatch.setattr(
+        "apps.leases.services.contract_generation.add_lease_document",
+        lambda **_kwargs: pytest.fail("document must not be created"),
+    )
+
+    with pytest.raises(LeaseReadOnly):
+        generate_contract(lease=lease, actor=landlord, values=VALID_VALUES)
 
 
 def test_generated_metadata_is_persisted_at_immutable_record_creation(

@@ -4,6 +4,7 @@ import pytest
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
 
+from apps.leases.middleware import LeaseReadOnly
 from apps.leases.models import Lease, LeaseMember, Property
 from apps.rent.models import RentPeriod, RentSchedule
 from apps.rent.services.periods import generate_periods
@@ -132,6 +133,21 @@ def test_generation_returns_empty_when_schedule_is_inactive(lease):
     RentSchedule.objects.create(lease=lease, amount=18_000, due_day=5, active=False)
 
     assert generate_periods(lease=lease, through=date(2026, 8, 31)) == []
+    assert RentPeriod.objects.count() == 0
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("status", [Lease.Status.ENDED, Lease.Status.CANCELLED])
+def test_generation_rejects_authoritative_read_only_lease(
+    lease,
+    schedule,
+    status,
+):
+    Lease.objects.filter(pk=lease.pk).update(status=status)
+
+    with pytest.raises(LeaseReadOnly):
+        generate_periods(lease=lease, through=date(2026, 10, 31))
+
     assert RentPeriod.objects.count() == 0
 
 

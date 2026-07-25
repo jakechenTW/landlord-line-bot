@@ -580,6 +580,35 @@ def test_attachment_download_is_constrained_then_redirected_with_private_headers
     }
 
 
+@pytest.mark.parametrize("status", [Lease.Status.ENDED, Lease.Status.CANCELLED])
+def test_read_only_lease_keeps_historical_attachment_download_available(
+    client,
+    maintenance_request,
+    maintenance_users,
+    monkeypatch,
+    status,
+):
+    attachment = MaintenanceAttachment.objects.create(
+        request=maintenance_request,
+        uploaded_by=maintenance_users["tenant"],
+        storage_key="leases/private/historical-key",
+        content_type="image/jpeg",
+        size=123,
+        sha256="0" * 64,
+    )
+    Lease.objects.filter(pk=maintenance_request.lease_id).update(status=status)
+    monkeypatch.setattr(
+        "apps.maintenance.views.attachment_download_url",
+        Mock(return_value="https://storage.example/historical"),
+    )
+    client.force_login(maintenance_users["landlord"])
+
+    response = client.get(download_url(attachment))
+
+    assert response.status_code == 302
+    assert response.url == "https://storage.example/historical"
+
+
 def test_unauthorized_attachment_download_is_404_before_service(
     client, maintenance_request, maintenance_users, monkeypatch
 ):

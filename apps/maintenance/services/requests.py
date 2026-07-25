@@ -5,6 +5,7 @@ from django.utils import timezone
 from apps.audit.services import record_event
 from apps.leases.authorization import require_lease_role
 from apps.leases.models import Lease, LeaseMember
+from apps.leases.services.leases import require_mutable_lease
 from apps.maintenance.models import MaintenanceRequest, MaintenanceStatusEvent
 from apps.notifications.services.outbox import enqueue_notification
 
@@ -23,11 +24,6 @@ TENANT_TRANSITIONS = {
     (MaintenanceRequest.Status.COMPLETED, MaintenanceRequest.Status.PENDING),
     (MaintenanceRequest.Status.CLOSED, MaintenanceRequest.Status.PENDING),
 }
-
-
-def _require_active_lease(lease):
-    if lease.status != Lease.Status.ACTIVE:
-        raise ValidationError("Maintenance changes require an active lease.")
 
 
 def _normalize_required_text(*, field, value, max_length):
@@ -103,7 +99,7 @@ def _notify_transition(*, request, event, actor, event_type):
 @transaction.atomic
 def create_request(*, lease, actor, title, description, contact_window):
     locked_lease = Lease.objects.select_for_update().get(pk=lease.pk)
-    _require_active_lease(locked_lease)
+    require_mutable_lease(locked_lease)
     require_lease_role(
         user=actor,
         lease=locked_lease,
@@ -148,10 +144,10 @@ def create_request(*, lease, actor, title, description, contact_window):
 def transition_request(*, request, actor, target_status):
     locked = (
         MaintenanceRequest.objects.select_for_update()
-        .select_related("lease")
         .get(pk=request.pk)
     )
-    _require_active_lease(locked.lease)
+    locked.lease = Lease.objects.select_for_update().get(pk=locked.lease_id)
+    require_mutable_lease(locked.lease)
     membership = require_lease_role(
         user=actor,
         lease=locked.lease,

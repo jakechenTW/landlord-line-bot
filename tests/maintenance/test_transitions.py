@@ -9,6 +9,7 @@ from django.db.models.deletion import ProtectedError
 from django.utils import timezone
 
 from apps.audit.models import AuditEvent
+from apps.leases.middleware import LeaseReadOnly
 from apps.leases.models import Lease, LeaseMember, Property
 from apps.maintenance.models import MaintenanceRequest, MaintenanceStatusEvent
 from apps.maintenance.services import requests as request_services
@@ -512,19 +513,31 @@ def test_create_accepts_exact_text_boundaries(lease, users):
 
 
 @pytest.mark.django_db
-def test_ended_lease_is_read_only(lease, users):
+@pytest.mark.parametrize("status", [Lease.Status.ENDED, Lease.Status.CANCELLED])
+def test_ended_lease_is_read_only(lease, users, status):
     request = make_request(lease, users["tenant"])
-    lease.status = Lease.Status.ENDED
+    lease.status = status
     lease.save(update_fields=["status"])
+    baseline_requests = MaintenanceRequest.objects.count()
+    baseline_events = MaintenanceStatusEvent.objects.count()
+    baseline_audits = AuditEvent.objects.count()
+    baseline_deliveries = NotificationDelivery.objects.count()
 
-    with pytest.raises(ValidationError):
+    with pytest.raises(LeaseReadOnly):
         make_request(lease, users["tenant"])
-    with pytest.raises(ValidationError):
+    with pytest.raises(LeaseReadOnly):
         transition_request(
             request=request,
             actor=users["landlord"],
             target_status=MaintenanceRequest.Status.ACCEPTED,
         )
+
+    request.refresh_from_db()
+    assert request.status == MaintenanceRequest.Status.PENDING
+    assert MaintenanceRequest.objects.count() == baseline_requests
+    assert MaintenanceStatusEvent.objects.count() == baseline_events
+    assert AuditEvent.objects.count() == baseline_audits
+    assert NotificationDelivery.objects.count() == baseline_deliveries
 
 
 @pytest.mark.django_db

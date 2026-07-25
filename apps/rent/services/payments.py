@@ -10,7 +10,9 @@ from django.utils import timezone
 from apps.audit.services import record_event
 from apps.documents.storage import delete_private_file, store_private_file
 from apps.leases.authorization import require_lease_role
+from apps.leases.middleware import LeaseReadOnly
 from apps.leases.models import Lease, LeaseMember
+from apps.leases.services.leases import require_mutable_lease
 from apps.notifications.services.outbox import enqueue_notification
 from apps.rent.models import (
     PaymentProofStaging,
@@ -28,12 +30,11 @@ MAX_PROOF_RETRY_DELAY = timedelta(hours=1)
 
 
 def _locked_period(period):
-    return RentPeriod.objects.select_for_update().select_related("lease").get(pk=period.pk)
-
-
-def _require_active_lease(period):
-    if period.lease.status != Lease.Status.ACTIVE:
-        raise ValidationError("Payment changes require an active lease.")
+    locked_period = RentPeriod.objects.select_for_update().get(pk=period.pk)
+    locked_period.lease = Lease.objects.select_for_update().get(
+        pk=locked_period.lease_id
+    )
+    return locked_period
 
 
 def _notify_counterparts(*, report, role, event_type):
@@ -65,7 +66,7 @@ def _notify_counterparts(*, report, role, event_type):
 @transaction.atomic
 def change_period(*, period, actor, due_on=None, amount=None, paused=None):
     locked = _locked_period(period)
-    _require_active_lease(locked)
+    require_mutable_lease(locked.lease)
     require_lease_role(
         user=actor,
         lease=locked.lease,
@@ -133,7 +134,7 @@ def _read_proof(proof_file):
 def report_payment(*, period, actor, note, proof_file=None):
     with transaction.atomic():
         locked = _locked_period(period)
-        _require_active_lease(locked)
+        require_mutable_lease(locked.lease)
         require_lease_role(
             user=actor,
             lease=locked.lease,
@@ -255,6 +256,14 @@ def finalize_payment_proof(*, staging_id):
             if staging.next_attempt_at > now:
                 return "not_due"
             report = staging.report
+            locked_lease = Lease.objects.select_for_update().get(
+                pk=report.period.lease_id
+            )
+            try:
+                require_mutable_lease(locked_lease)
+            except LeaseReadOnly:
+                staging.delete()
+                return "discarded"
             if report.proof_storage_key:
                 if (
                     report.proof_storage_key == staging.storage_key
@@ -339,10 +348,8 @@ def review_payment(*, report, actor, decision, note=""):
         raise ValidationError({"decision": "Decision must be confirm or return."})
 
     locked_report = PaymentReport.objects.select_for_update().get(pk=report.pk)
-    locked_period = RentPeriod.objects.select_for_update().select_related("lease").get(
-        pk=locked_report.period_id
-    )
-    _require_active_lease(locked_period)
+    locked_period = _locked_period(locked_report.period)
+    require_mutable_lease(locked_period.lease)
     require_lease_role(
         user=actor,
         lease=locked_period.lease,
@@ -394,7 +401,7 @@ def review_payment(*, report, actor, decision, note=""):
 @transaction.atomic
 def record_offline_payment(*, period, actor):
     locked = _locked_period(period)
-    _require_active_lease(locked)
+    require_mutable_lease(locked.lease)
     require_lease_role(
         user=actor,
         lease=locked.lease,

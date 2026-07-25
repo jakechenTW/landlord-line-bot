@@ -10,6 +10,7 @@ from django.utils import timezone
 
 from apps.audit.models import AuditEvent
 from apps.documents.storage import StoredObject
+from apps.leases.middleware import LeaseReadOnly
 from apps.leases.models import Lease, LeaseDocument, LeaseMember, Property
 from apps.notifications.models import NotificationDelivery
 from apps.rent.models import (
@@ -21,6 +22,7 @@ from apps.rent.models import (
 from apps.rent.services.payments import (
     change_period,
     finalize_payment_proof,
+    record_offline_payment,
     report_payment,
     review_payment,
 )
@@ -146,7 +148,7 @@ def test_change_period_rejects_inactive_lease(period, users):
     period.lease.status = Lease.Status.ENDED
     period.lease.save(update_fields=["status"])
 
-    with pytest.raises(ValidationError, match="active"):
+    with pytest.raises(LeaseReadOnly):
         change_period(period=period, actor=users["landlord"], amount=19_000)
 
 
@@ -253,8 +255,51 @@ def test_report_rejects_paid_pending_and_paused_periods(period, users, status, p
 def test_report_rejects_inactive_lease(period, users):
     Lease.objects.filter(pk=period.lease_id).update(status=Lease.Status.CANCELLED)
 
-    with pytest.raises(ValidationError, match="active"):
+    with pytest.raises(LeaseReadOnly):
         report_payment(period=period, actor=users["tenant"], note="不應成功")
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("status", [Lease.Status.ENDED, Lease.Status.CANCELLED])
+def test_read_only_lease_rejects_review_and_offline_payment_without_side_effects(
+    period,
+    users,
+    status,
+):
+    report = report_payment(
+        period=period,
+        actor=users["tenant"],
+        note="待審核",
+    )
+    offline_period = RentPeriod.objects.create(
+        lease=period.lease,
+        year=period.year,
+        month=period.month + 1,
+        due_on=period.due_on + timedelta(days=31),
+        amount=period.amount,
+    )
+    Lease.objects.filter(pk=period.lease_id).update(status=status)
+    baseline_audits = AuditEvent.objects.count()
+    baseline_deliveries = NotificationDelivery.objects.count()
+
+    with pytest.raises(LeaseReadOnly):
+        review_payment(
+            report=report,
+            actor=users["landlord"],
+            decision="confirm",
+        )
+    with pytest.raises(LeaseReadOnly):
+        record_offline_payment(
+            period=offline_period,
+            actor=users["landlord"],
+        )
+
+    report.refresh_from_db()
+    offline_period.refresh_from_db()
+    assert report.status == PaymentReport.Status.SUBMITTED
+    assert offline_period.status == RentPeriod.Status.WAITING
+    assert AuditEvent.objects.count() == baseline_audits
+    assert NotificationDelivery.objects.count() == baseline_deliveries
 
 
 @pytest.mark.django_db

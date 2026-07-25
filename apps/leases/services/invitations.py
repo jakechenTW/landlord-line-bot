@@ -11,7 +11,8 @@ from django.utils import timezone
 from apps.accounts.services.rich_menu_assignment import schedule_rich_menu_assignment
 from apps.audit.services import record_event
 from apps.leases.authorization import require_lease_role
-from apps.leases.models import Invitation, InvitationAttemptBucket, LeaseMember
+from apps.leases.models import Invitation, InvitationAttemptBucket, Lease, LeaseMember
+from apps.leases.services.leases import require_mutable_lease
 
 
 SHORT_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -96,12 +97,18 @@ def consume_short_code_attempt(*, session_key: str, ip_address: str, now: dateti
 
 @transaction.atomic
 def issue_invitation(*, lease, actor, ttl: timedelta) -> IssuedInvitation:
-    require_lease_role(user=actor, lease=lease, roles={LeaseMember.Role.LANDLORD})
+    locked_lease = Lease.objects.select_for_update().get(pk=lease.pk)
+    require_lease_role(
+        user=actor,
+        lease=locked_lease,
+        roles={LeaseMember.Role.LANDLORD},
+    )
+    require_mutable_lease(locked_lease)
     link_token = secrets.token_urlsafe(16)
     short_code = _generate_short_code()
     expires_at = timezone.now() + ttl
     invitation = Invitation.objects.create(
-        lease=lease,
+        lease=locked_lease,
         link_token_hash=_hash(link_token),
         short_code_hash=_hash(short_code),
         expires_at=expires_at,
@@ -111,7 +118,10 @@ def issue_invitation(*, lease, actor, ttl: timedelta) -> IssuedInvitation:
         actor=actor,
         action="invitation.issued",
         target=invitation,
-        after={"lease_id": str(lease.id), "expires_at": expires_at.isoformat()},
+        after={
+            "lease_id": str(locked_lease.id),
+            "expires_at": expires_at.isoformat(),
+        },
     )
     return IssuedInvitation(
         invitation_id=invitation.id,
@@ -128,11 +138,13 @@ def revoke_invitation(*, invitation_id: UUID, actor) -> None:
     except Invitation.DoesNotExist as error:
         raise InvitationUnavailable from error
 
+    locked_lease = Lease.objects.select_for_update().get(pk=invitation.lease_id)
     require_lease_role(
         user=actor,
-        lease=invitation.lease,
+        lease=locked_lease,
         roles={LeaseMember.Role.LANDLORD},
     )
+    require_mutable_lease(locked_lease)
     if invitation.used_at or invitation.revoked_at or invitation.expires_at <= timezone.now():
         raise InvitationUnavailable
 
@@ -160,15 +172,17 @@ def accept_invitation(*, credential: str, user) -> LeaseMember:
     except Invitation.DoesNotExist as error:
         raise InvitationUnavailable from error
 
+    locked_lease = Lease.objects.select_for_update().get(pk=invitation.lease_id)
+    require_mutable_lease(locked_lease)
     if invitation.used_at or invitation.revoked_at or invitation.expires_at <= timezone.now():
         raise InvitationUnavailable
 
-    if LeaseMember.objects.active().filter(lease=invitation.lease, user=user).exists():
+    if LeaseMember.objects.active().filter(lease=locked_lease, user=user).exists():
         raise InvitationUnavailable
     try:
         with transaction.atomic():
             member = LeaseMember.objects.create(
-                lease=invitation.lease,
+                lease=locked_lease,
                 user=user,
                 role=LeaseMember.Role.TENANT,
             )
@@ -179,7 +193,7 @@ def accept_invitation(*, credential: str, user) -> LeaseMember:
     record_event(
         actor=user,
         action="invitation.accepted",
-        target=invitation.lease,
+        target=locked_lease,
         after={"member_id": str(member.id)},
     )
     schedule_rich_menu_assignment(user=user)

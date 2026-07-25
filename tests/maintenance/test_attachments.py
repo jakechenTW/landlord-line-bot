@@ -12,6 +12,7 @@ from PIL import Image
 
 from apps.audit.models import AuditEvent
 from apps.documents.storage import StoredObject
+from apps.leases.middleware import LeaseReadOnly
 from apps.leases.models import Lease, LeaseMember
 from apps.maintenance.models import (
     MaintenanceAttachment,
@@ -272,7 +273,7 @@ def test_ended_or_cancelled_lease_rejects_upload_before_storage(
     open_image = Mock(side_effect=AssertionError("Pillow must not inspect the file"))
     monkeypatch.setattr(attachment_services.Image, "open", open_image)
 
-    with pytest.raises(ValidationError, match="active lease"):
+    with pytest.raises(LeaseReadOnly):
         add_attachment(
             request=maintenance_request,
             actor=maintenance_users["landlord"],
@@ -702,7 +703,7 @@ def test_authorization_change_after_upload_rechecks_and_deletes_local_object(
     monkeypatch.setattr(attachment_services, "delete_private_file", delete)
     baseline_audits = AuditEvent.objects.count()
 
-    expected_error = PermissionDenied if change == "remove_member" else ValidationError
+    expected_error = PermissionDenied if change == "remove_member" else LeaseReadOnly
     with pytest.raises(expected_error):
         add_attachment(
             request=maintenance_request,

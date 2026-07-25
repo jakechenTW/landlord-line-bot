@@ -7,7 +7,8 @@ from django.utils import timezone
 from apps.accounts.services.rich_menu_assignment import schedule_rich_menu_assignment
 from apps.audit.services import record_event
 from apps.leases.authorization import require_lease_role
-from apps.leases.models import LeaseMember
+from apps.leases.models import Lease, LeaseMember
+from apps.leases.services.leases import require_mutable_lease
 
 
 @transaction.atomic
@@ -17,11 +18,13 @@ def remove_membership(*, member, actor) -> LeaseMember:
         .select_related("lease", "user")
         .get(pk=member.pk)
     )
+    locked_lease = Lease.objects.select_for_update().get(pk=locked.lease_id)
     require_lease_role(
         user=actor,
-        lease=locked.lease,
+        lease=locked_lease,
         roles={LeaseMember.Role.LANDLORD},
     )
+    require_mutable_lease(locked_lease)
     if locked.removed_at is not None:
         raise ValidationError("Lease membership has already been removed.")
 

@@ -186,6 +186,38 @@ def test_expired_staging_is_deleted_without_upload(payment_context, monkeypatch)
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("status", [Lease.Status.ENDED, Lease.Status.CANCELLED])
+def test_read_only_lease_discards_staging_without_upload_or_retry(
+    payment_context,
+    monkeypatch,
+    status,
+):
+    period, users = payment_context
+    report = report_payment(
+        period=period,
+        actor=users["tenant"],
+        note="附證明",
+        proof_file=_proof(),
+    )
+    staging = PaymentProofStaging.objects.get()
+    Lease.objects.filter(pk=period.lease_id).update(status=status)
+    monkeypatch.setattr(
+        "apps.rent.services.payments.decrypt_staged_proof",
+        lambda **_kwargs: pytest.fail("proof must not be decrypted"),
+    )
+    monkeypatch.setattr(
+        "apps.rent.services.payments.store_private_file",
+        lambda **_kwargs: pytest.fail("proof must not be uploaded"),
+    )
+
+    assert finalize_payment_proof(staging_id=staging.id) == "discarded"
+
+    report.refresh_from_db()
+    assert not PaymentProofStaging.objects.filter(pk=staging.id).exists()
+    assert report.proof_storage_key == ""
+
+
+@pytest.mark.django_db
 def test_periodic_retry_scans_due_rows_in_deterministic_limited_batch(
     payment_context, monkeypatch
 ):

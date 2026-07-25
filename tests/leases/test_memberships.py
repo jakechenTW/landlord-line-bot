@@ -4,7 +4,8 @@ import pytest
 from django.core.exceptions import PermissionDenied
 
 from apps.audit.models import AuditEvent
-from apps.leases.models import LeaseMember
+from apps.leases.middleware import LeaseReadOnly
+from apps.leases.models import Lease, LeaseMember
 from apps.leases.services.leases import create_lease
 from apps.leases.services.memberships import remove_membership
 
@@ -71,6 +72,34 @@ def test_non_landlord_cannot_remove_member(landlord, tenant, another_user, lease
 
     member.refresh_from_db()
     assert member.removed_at is None
+
+
+@pytest.mark.parametrize("status", [Lease.Status.ENDED, Lease.Status.CANCELLED])
+def test_read_only_lease_rejects_membership_removal_without_side_effects(
+    landlord,
+    tenant,
+    lease,
+    status,
+    monkeypatch,
+):
+    member = LeaseMember.objects.create(
+        lease=lease,
+        user=tenant,
+        role=LeaseMember.Role.TENANT,
+    )
+    Lease.objects.filter(pk=lease.pk).update(status=status)
+    baseline_audits = AuditEvent.objects.count()
+    monkeypatch.setattr(
+        "apps.leases.services.memberships.schedule_rich_menu_assignment",
+        lambda **_kwargs: pytest.fail("Rich Menu must not be scheduled"),
+    )
+
+    with pytest.raises(LeaseReadOnly):
+        remove_membership(member=member, actor=landlord)
+
+    member.refresh_from_db()
+    assert member.removed_at is None
+    assert AuditEvent.objects.count() == baseline_audits
 
 
 def test_broker_failure_does_not_undo_member_removal(

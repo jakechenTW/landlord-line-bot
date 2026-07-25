@@ -8,7 +8,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import Client
 from django.utils import timezone
 
-from apps.leases.models import LeaseDocument, LeaseMember
+from apps.leases.models import Lease, LeaseDocument, LeaseMember
 from apps.leases.services.leases import create_lease
 
 
@@ -293,6 +293,27 @@ def test_active_member_receives_short_lived_private_redirect(
     assert response["Cache-Control"] == "private, no-store"
     assert response["Referrer-Policy"] == "no-referrer"
     create_url.assert_called_once_with(key=lease_document.storage_key, expires_in=300)
+
+
+@pytest.mark.parametrize("status", [Lease.Status.ENDED, Lease.Status.CANCELLED])
+def test_read_only_lease_keeps_historical_document_download_available(
+    client,
+    landlord,
+    lease,
+    lease_document,
+    status,
+):
+    Lease.objects.filter(pk=lease.pk).update(status=status)
+    client.force_login(landlord)
+
+    with patch(
+        "apps.leases.views.documents.create_download_url",
+        return_value="https://files.test/historical",
+    ):
+        response = client.get(download_url(lease_document))
+
+    assert response.status_code == 302
+    assert response.url == "https://files.test/historical"
 
 
 def test_removed_member_cannot_download(client, tenant, lease, lease_document):

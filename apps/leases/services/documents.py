@@ -14,6 +14,7 @@ from apps.leases.models import (
     LeaseMember,
     _permit_effective_document_transition,
 )
+from apps.leases.services.leases import require_mutable_lease
 
 
 ALLOWED_CONTENT_TYPES = {"application/pdf", "image/jpeg", "image/png"}
@@ -67,6 +68,12 @@ def add_lease_document(
         raise ValidationError(
             {"template_version": "Uploaded documents require an empty template version."}
         )
+    persisted_lease = Lease.objects.get(pk=lease.pk)
+    require_lease_document_member(
+        user=actor,
+        lease=persisted_lease,
+    )
+    require_mutable_lease(persisted_lease)
     content, content_type = _validated_file_bytes(file=file)
 
     locked_lease = Lease.objects.select_for_update().get(pk=lease.pk)
@@ -74,6 +81,7 @@ def add_lease_document(
         user=actor,
         lease=locked_lease,
     )
+    require_mutable_lease(locked_lease)
     latest_document = (
         LeaseDocument.objects.filter(lease=locked_lease).order_by("-version").first()
     )
@@ -120,6 +128,7 @@ def mark_effective_document(*, document, actor) -> LeaseDocument:
         lease=locked_lease,
         roles={LeaseMember.Role.LANDLORD},
     )
+    require_mutable_lease(locked_lease)
     documents = list(LeaseDocument.objects.select_for_update().filter(lease=locked_lease))
     locked_document = next((item for item in documents if item.pk == document.pk), None)
     if locked_document is None:

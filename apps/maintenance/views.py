@@ -6,6 +6,7 @@ from django.http import Http404, HttpResponse, HttpResponseRedirect
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_GET, require_http_methods
 
+from apps.leases.middleware import LeaseReadOnly
 from apps.leases.models import Lease, LeaseMember
 from apps.maintenance.models import (
     MaintenanceAttachment,
@@ -264,6 +265,8 @@ def request_create(request, lease_id):
             description=form.cleaned_data["description"],
             contact_window=form.cleaned_data["contact_window"],
         )
+    except LeaseReadOnly:
+        raise
     except PermissionDenied as error:
         raise Http404 from error
     except ValidationError:
@@ -375,6 +378,8 @@ def request_detail(request, request_id):
 
     try:
         operation()
+    except LeaseReadOnly:
+        raise
     except PermissionDenied as error:
         raise Http404 from error
     except InvalidMaintenanceTransition:

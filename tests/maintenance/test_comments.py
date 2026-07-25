@@ -4,6 +4,7 @@ from django.db.models.deletion import ProtectedError
 from django.utils import timezone
 
 from apps.audit.models import AuditEvent
+from apps.leases.middleware import LeaseReadOnly
 from apps.leases.models import Lease, LeaseMember
 from apps.maintenance.models import (
     MaintenanceComment,
@@ -131,7 +132,7 @@ def test_ended_or_cancelled_lease_rejects_new_comments(
 ):
     Lease.objects.filter(pk=maintenance_request.lease_id).update(status=lease_status)
 
-    with pytest.raises(ValidationError, match="active lease"):
+    with pytest.raises(LeaseReadOnly):
         add_comment(
             request=maintenance_request,
             actor=maintenance_users["landlord"],

@@ -1,5 +1,5 @@
 import hashlib
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from django.core.exceptions import PermissionDenied, ValidationError
@@ -8,7 +8,8 @@ from django.db.models.deletion import ProtectedError
 
 from apps.audit.models import AuditEvent
 from apps.documents.storage import StoredObject
-from apps.leases.models import LeaseDocument, LeaseMember
+from apps.leases.middleware import LeaseReadOnly
+from apps.leases.models import Lease, LeaseDocument, LeaseMember
 from apps.leases.services.documents import add_lease_document, mark_effective_document
 from apps.leases.services.leases import create_lease
 
@@ -155,6 +156,49 @@ def test_marking_effective_replaces_previous_and_audits_ids(landlord, lease, pdf
     )
     assert event.before == {"effective_document_id": str(first.id)}
     assert event.after == {"effective_document_id": str(second.id)}
+
+
+@pytest.mark.parametrize("status", [Lease.Status.ENDED, Lease.Status.CANCELLED])
+def test_read_only_lease_rejects_upload_and_effective_selection_before_side_effects(
+    landlord,
+    lease,
+    pdf_file,
+    store_file,
+    status,
+    monkeypatch,
+):
+    document = add_lease_document(
+        lease=lease,
+        actor=landlord,
+        file=pdf_file,
+        kind=LeaseDocument.Kind.SIGNED,
+        source=LeaseDocument.Source.UPLOAD,
+    )
+    Lease.objects.filter(pk=lease.pk).update(status=status)
+    unread_file = Mock(content_type="application/pdf")
+    unread_file.read.side_effect = AssertionError("file must not be read")
+    monkeypatch.setattr(
+        "apps.leases.services.documents.store_private_file",
+        lambda **_kwargs: pytest.fail("storage must not be called"),
+    )
+    baseline_documents = LeaseDocument.objects.count()
+    baseline_audits = AuditEvent.objects.count()
+
+    with pytest.raises(LeaseReadOnly):
+        add_lease_document(
+            lease=lease,
+            actor=landlord,
+            file=unread_file,
+            kind=LeaseDocument.Kind.SIGNED,
+            source=LeaseDocument.Source.UPLOAD,
+        )
+    with pytest.raises(LeaseReadOnly):
+        mark_effective_document(document=document, actor=landlord)
+
+    document.refresh_from_db()
+    assert document.is_effective is False
+    assert LeaseDocument.objects.count() == baseline_documents
+    assert AuditEvent.objects.count() == baseline_audits
 
 
 def test_metadata_failure_deletes_stored_blob_and_reraises(landlord, lease, pdf_file):

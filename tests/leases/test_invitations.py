@@ -6,7 +6,8 @@ from django.core.exceptions import PermissionDenied
 from django.utils import timezone
 
 from apps.audit.models import AuditEvent
-from apps.leases.models import Invitation, InvitationAttemptBucket, LeaseMember
+from apps.leases.middleware import LeaseReadOnly
+from apps.leases.models import Invitation, InvitationAttemptBucket, Lease, LeaseMember
 from apps.leases.services.invitations import (
     InvitationUnavailable,
     accept_invitation,
@@ -74,6 +75,41 @@ def test_revoked_invitation_cannot_be_accepted(landlord, tenant, lease):
 
     with pytest.raises(InvitationUnavailable):
         accept_invitation(credential=issued.short_code, user=tenant)
+
+
+@pytest.mark.parametrize("status", [Lease.Status.ENDED, Lease.Status.CANCELLED])
+def test_read_only_lease_rejects_revoke_and_accept_without_side_effects(
+    landlord,
+    tenant,
+    lease,
+    status,
+    monkeypatch,
+):
+    issued = issue_invitation(
+        lease=lease,
+        actor=landlord,
+        ttl=timedelta(hours=24),
+    )
+    Lease.objects.filter(pk=lease.pk).update(status=status)
+    baseline_audits = AuditEvent.objects.count()
+    monkeypatch.setattr(
+        "apps.leases.services.invitations.schedule_rich_menu_assignment",
+        lambda **_kwargs: pytest.fail("Rich Menu must not be scheduled"),
+    )
+
+    with pytest.raises(LeaseReadOnly):
+        revoke_invitation(invitation_id=issued.invitation_id, actor=landlord)
+    with pytest.raises(LeaseReadOnly):
+        accept_invitation(credential=issued.link_token, user=tenant)
+
+    invitation = Invitation.objects.get(pk=issued.invitation_id)
+    assert invitation.revoked_at is None
+    assert invitation.used_at is None
+    assert not LeaseMember.objects.active().filter(
+        lease=lease,
+        user=tenant,
+    ).exists()
+    assert AuditEvent.objects.count() == baseline_audits
 
 
 def test_short_codes_ignore_case_but_link_tokens_remain_case_sensitive(
