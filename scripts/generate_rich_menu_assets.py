@@ -8,26 +8,17 @@ WIDTH = 2500
 HEIGHT = 843
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "static" / "rich_menus"
-FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-MENUS = {
-    "landlord": (
-        ("OVERVIEW", "HOME"),
-        ("RENT", "PAYMENTS"),
-        ("REPAIR", "MAINTENANCE"),
-        ("LEASE", "DOCUMENTS"),
-    ),
-    "tenant": (
-        ("MY LEASE", "HOME"),
-        ("REPORT", "PAYMENT"),
-        ("REQUEST", "REPAIR"),
-        ("TRACK", "STATUS"),
-    ),
+FONT_PATH = ROOT / "assets" / "fonts" / "RentBotMenuSans-Bold-subset.ttf"
+LICENSE_PATH = ROOT / "assets" / "fonts" / "OFL-NotoSansTC.txt"
+ASSET_LABELS = {
+    "landlord": ("總覽", "收租", "報修", "租約"),
+    "tenant": ("我的租約", "回報付款", "我要報修", "進度"),
     "combined": (
-        ("ROLES", "OVERVIEW"),
-        ("OWNER", "HOME"),
-        ("RENT", "PAYMENTS"),
-        ("TENANT", "LEASE"),
-        ("REPORT", "PAYMENT"),
+        "角色總覽",
+        "房東總覽",
+        "收租",
+        "我的租約",
+        "回報付款",
     ),
 }
 PALETTE = {
@@ -37,15 +28,14 @@ PALETTE = {
 }
 
 
-def generate(role, labels):
+def generate(*, role, labels, output_dir):
     dark, light = PALETTE[role]
     image = Image.new("RGB", (WIDTH, HEIGHT), light)
     draw = ImageDraw.Draw(image)
-    font = ImageFont.truetype(FONT, 74)
-    small = ImageFont.truetype(FONT, 38)
+    font = ImageFont.truetype(str(FONT_PATH), 74)
     base, remainder = divmod(WIDTH, len(labels))
     x = 0
-    for index, (primary, secondary) in enumerate(labels):
+    for index, label in enumerate(labels):
         cell_width = base + (1 if index < remainder else 0)
         if index % 2:
             draw.rectangle((x, 0, x + cell_width - 1, HEIGHT - 1), fill="#FFFFFF")
@@ -62,27 +52,27 @@ def generate(role, labels):
             fill=dark,
             width=10,
         )
-        for text, y, selected_font in (
-            (primary, 390, font),
-            (secondary, 500, small),
-        ):
-            box = draw.textbbox((0, 0), text, font=selected_font)
-            draw.text(
-                (center - (box[2] - box[0]) // 2, y),
-                text,
-                font=selected_font,
-                fill=dark,
-            )
+        box = draw.textbbox((0, 0), label, font=font)
+        draw.text(
+            (center - (box[2] - box[0]) // 2, 430),
+            label,
+            font=font,
+            fill=dark,
+        )
         if index:
             draw.line((x, 80, x, HEIGHT - 80), fill=dark, width=3)
         x += cell_width
-    image.save(OUTPUT / f"{role}-v1.png", format="PNG", optimize=True)
+    image.save(output_dir / f"{role}-v1.png", format="PNG", optimize=True)
+
+
+def generate_all(*, output_dir=OUTPUT):
+    output_dir.mkdir(parents=True, exist_ok=True)
+    for role, labels in ASSET_LABELS.items():
+        generate(role=role, labels=labels, output_dir=output_dir)
 
 
 def main():
-    OUTPUT.mkdir(parents=True, exist_ok=True)
-    for role, labels in MENUS.items():
-        generate(role, labels)
+    generate_all()
 
 
 if __name__ == "__main__":

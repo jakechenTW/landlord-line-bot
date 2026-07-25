@@ -25,16 +25,29 @@ RICH_MENU_ALIASES = {
     "tenant": "rentbot-tenant-v1",
     "combined": "rentbot-combined-v1",
 }
+MANAGED_MENU_NAMES = {
+    "landlord": "rentbot-managed:landlord:v1",
+    "tenant": "rentbot-managed:tenant:v1",
+    "combined": "rentbot-managed:combined:v1",
+}
+LEGACY_MANAGED_MENU_NAMES = {
+    role: f"租屋管家 {role} v1" for role in RICH_MENU_ALIASES
+}
 
 
-class RichMenuAliasConflict(PermanentLineError):
-    """Another provisioner created the stable alias first."""
+class RichMenuAliasCreationError(PermanentLineError):
+    """LINE rejected alias creation with its documented HTTP 400."""
 
 
 class RichMenuIds(NamedTuple):
     landlord: str
     tenant: str
     combined: str
+
+
+class RichMenuSummary(NamedTuple):
+    rich_menu_id: str
+    name: str
 
 
 def _production_origin() -> str:
@@ -59,6 +72,10 @@ class MenuSpec:
     def alias(self):
         return RICH_MENU_ALIASES[self.role]
 
+    @property
+    def managed_name(self):
+        return MANAGED_MENU_NAMES[self.role]
+
     def payload(self):
         origin = _production_origin()
         count = len(self.labels_and_paths)
@@ -81,7 +98,7 @@ class MenuSpec:
         return {
             "size": {"width": 2500, "height": 843},
             "selected": True,
-            "name": f"租屋管家 {self.role} v1",
+            "name": self.managed_name,
             "chatBarText": "開啟租屋管家",
             "areas": areas,
         }
@@ -131,7 +148,7 @@ def _request(
     base_url=JSON_API_BASE,
     path,
     allow_not_found=False,
-    conflict_on_409=False,
+    alias_creation=False,
     **kwargs,
 ):
     token = require_line_delivery_configuration()
@@ -155,8 +172,8 @@ def _request(
         return response
     if allow_not_found and response.status_code == 404:
         return None
-    if conflict_on_409 and response.status_code == 409:
-        raise RichMenuAliasConflict("alias_conflict")
+    if alias_creation and response.status_code == 400:
+        raise RichMenuAliasCreationError("permanent_http_status")
     if response.status_code >= 500:
         raise TemporaryLineError("temporary_http_status")
     if 400 <= response.status_code < 500:
@@ -188,6 +205,27 @@ def get_rich_menu_alias(alias: str) -> str | None:
     return rich_menu_id
 
 
+def list_rich_menus() -> list[RichMenuSummary]:
+    payload = _json_object(_request("GET", path="/v2/bot/richmenu/list"))
+    menus = payload.get("richmenus")
+    if not isinstance(menus, list):
+        raise PermanentLineError("invalid_line_response")
+    summaries = []
+    for menu in menus:
+        if not isinstance(menu, dict):
+            raise PermanentLineError("invalid_line_response")
+        rich_menu_id = menu.get("richMenuId")
+        name = menu.get("name")
+        if (
+            not isinstance(rich_menu_id, str)
+            or not rich_menu_id
+            or not isinstance(name, str)
+        ):
+            raise PermanentLineError("invalid_line_response")
+        summaries.append(RichMenuSummary(rich_menu_id, name))
+    return summaries
+
+
 def create_rich_menu(payload: dict) -> str:
     response = _request("POST", path="/v2/bot/richmenu", json=payload)
     rich_menu_id = _json_object(response).get("richMenuId")
@@ -210,7 +248,7 @@ def create_rich_menu_alias(*, alias: str, rich_menu_id: str) -> None:
     _request(
         "POST",
         path="/v2/bot/richmenu/alias",
-        conflict_on_409=True,
+        alias_creation=True,
         json={"richMenuAliasId": alias, "richMenuId": rich_menu_id},
     )
 
@@ -241,42 +279,88 @@ def unlink_rich_menu(*, line_subject: str) -> None:
     )
 
 
-def _cleanup_candidate(rich_menu_id):
-    try:
-        delete_rich_menu(rich_menu_id)
-    except LineDeliveryError:
-        pass
-
-
-def _ensure_menu(spec: MenuSpec) -> str:
-    existing = get_rich_menu_alias(spec.alias)
-    if existing is not None:
-        return existing
-
-    candidate = create_rich_menu(spec.payload())
+def _create_and_alias_menu(spec: MenuSpec, payload: dict) -> str:
+    candidate = create_rich_menu(payload)
     try:
         upload_rich_menu_image(
             rich_menu_id=candidate,
             image_path=rich_menu_asset_path(spec.role),
         )
-        try:
-            create_rich_menu_alias(alias=spec.alias, rich_menu_id=candidate)
-        except RichMenuAliasConflict:
-            winner = get_rich_menu_alias(spec.alias)
-            if winner is None:
-                raise TemporaryLineError("alias_race_unresolved")
-            _cleanup_candidate(candidate)
-            return winner
     except Exception:
-        _cleanup_candidate(candidate)
+        delete_rich_menu(candidate)
         raise
-    return candidate
+
+    try:
+        create_rich_menu_alias(alias=spec.alias, rich_menu_id=candidate)
+    except RichMenuAliasCreationError as alias_error:
+        winner = get_rich_menu_alias(spec.alias)
+        if winner == candidate:
+            return candidate
+        delete_rich_menu(candidate)
+        if winner is None:
+            raise alias_error
+        return winner
+    except TemporaryLineError as alias_error:
+        try:
+            winner = get_rich_menu_alias(spec.alias)
+        except LineDeliveryError:
+            raise alias_error
+        if winner == candidate:
+            return candidate
+        delete_rich_menu(candidate)
+        if winner is not None:
+            return winner
+        raise alias_error
+    except Exception:
+        delete_rich_menu(candidate)
+        raise
+    else:
+        return candidate
+
+
+def _current_aliases() -> dict[str, str | None]:
+    return {
+        role: get_rich_menu_alias(spec.alias)
+        for role, spec in MENU_SPECS.items()
+    }
+
+
+def _reconcile_managed_menus(
+    menus: list[RichMenuSummary],
+) -> dict[str, str | None]:
+    aliases = _current_aliases()
+    protected = {menu_id for menu_id in aliases.values() if menu_id is not None}
+    managed_names = {
+        *MANAGED_MENU_NAMES.values(),
+        *LEGACY_MANAGED_MENU_NAMES.values(),
+    }
+    for menu in menus:
+        if menu.name in managed_names and menu.rich_menu_id not in protected:
+            delete_rich_menu(menu.rich_menu_id)
+    return aliases
+
+
+def _require_all_aliases(aliases: dict[str, str | None]) -> RichMenuIds:
+    if any(menu_id is None for menu_id in aliases.values()):
+        raise TemporaryLineError("alias_changed_during_reconciliation")
+    return RichMenuIds(
+        landlord=aliases["landlord"],
+        tenant=aliases["tenant"],
+        combined=aliases["combined"],
+    )
 
 
 def ensure_rich_menus() -> RichMenuIds:
     require_line_delivery_configuration()
-    return RichMenuIds(
-        landlord=_ensure_menu(MENU_SPECS["landlord"]),
-        tenant=_ensure_menu(MENU_SPECS["tenant"]),
-        combined=_ensure_menu(MENU_SPECS["combined"]),
-    )
+    _production_origin()
+    aliases = _reconcile_managed_menus(list_rich_menus())
+    payloads = {
+        role: spec.payload()
+        for role, spec in MENU_SPECS.items()
+        if aliases[role] is None
+    }
+    for role, spec in MENU_SPECS.items():
+        if aliases[role] is None:
+            aliases[role] = _create_and_alias_menu(spec, payloads[role])
+    aliases = _reconcile_managed_menus(list_rich_menus())
+    return _require_all_aliases(aliases)
