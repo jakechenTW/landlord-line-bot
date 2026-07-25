@@ -20,14 +20,17 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+  "django-stubs[compatible-mypy]>=5.2,<5.3",
   "factory-boy>=3.3,<4",
   "mypy>=1.15,<2",
   "moto[s3]>=5.1,<6",
   "pytest>=8.3,<9",
   "pytest-django>=4.10,<5",
+  "pytest-playwright>=0.7,<0.8",
   "pyyaml>=6,<7",
   "respx>=0.22,<0.23",
   "ruff>=0.11,<0.12",
+  "types-requests>=2.32,<3",
 ]
 
 [tool.pytest.ini_options]
@@ -36,3 +39,29 @@ python_files = ["test_*.py"]
 
 [tool.ruff]
 line-length = 100
+
+[tool.mypy]
+plugins = ["mypy_django_plugin.main"]
+check_untyped_defs = true
+explicit_package_bases = true
+warn_unused_ignores = true
+
+[tool.django-stubs]
+django_settings_module = "config.settings.test"
+
+[[tool.mypy.overrides]]
+module = ["boto3", "botocore.*", "celery", "celery.*", "weasyprint"]
+ignore_missing_imports = true
+disable_error_code = ["import-untyped"]
+
+[[tool.mypy.overrides]]
+module = [
+  "apps.accounts.tasks",
+  "apps.documents.storage",
+  "apps.leases.services.contract_generation",
+  "apps.notifications.tasks",
+  "apps.rent.tasks",
+  "config.celery",
+  "config.settings.base",
+]
+disable_error_code = ["import-untyped"]

@@ -1,9 +1,10 @@
 from pathlib import Path
+from typing import Any
 
 from django.core.exceptions import ValidationError
 
 
-TYPE_RULES = {
+TYPE_RULES: dict[str, dict[str, Any]] = {
     "application/pdf": {
         "extensions": {".pdf"},
         "magic": b"%PDF-",

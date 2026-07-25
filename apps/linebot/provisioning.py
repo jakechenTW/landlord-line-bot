@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Any
 from uuid import UUID, uuid4
 
 from django.db import transaction
@@ -76,7 +77,7 @@ def update_claimed_slot(
     last_error=None,
     release=False,
 ) -> bool:
-    changes = {"updated_at": timezone.now()}
+    changes: dict[str, Any] = {"updated_at": timezone.now()}
     if state is not None:
         changes["state"] = state
     if rich_menu_id is not None:

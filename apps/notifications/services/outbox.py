@@ -77,7 +77,7 @@ def claim_pending(*, limit: int) -> list[NotificationDelivery]:
 
     claimed_at = timezone.now()
     stale_before = claimed_at - CLAIM_LEASE_DURATION
-    deliveries = list(
+    deliveries: list[NotificationDelivery] = list(
         NotificationDelivery.objects.select_for_update(skip_locked=True)
         .filter(
             Q(

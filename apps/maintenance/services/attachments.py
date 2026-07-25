@@ -184,7 +184,7 @@ def _validated_image(file):
         "PNG": "image/png",
     }
     try:
-        content_type = content_types[detected_format]
+        content_type = content_types[str(detected_format)]
     except KeyError as error:
         raise ValidationError(
             {"file": "Only JPEG and PNG images are supported."}

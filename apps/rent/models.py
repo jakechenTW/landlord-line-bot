@@ -8,7 +8,10 @@ from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.utils import timezone
 
-_payment_report_transition = ContextVar("payment_report_transition", default=None)
+_payment_report_transition: ContextVar[str | None] = ContextVar(
+    "payment_report_transition",
+    default=None,
+)
 
 
 @contextmanager
@@ -233,7 +236,7 @@ class PaymentReport(models.Model):
                     self.REVIEW_FIELDS,
                     self.REVIEW_VALUE_FIELDS,
                 ),
-            }.get(operation)
+            }.get(operation) if operation is not None else None
             update_fields = set(kwargs.get("update_fields") or ())
             if transition_fields is None or update_fields != transition_fields[0]:
                 raise ValidationError("Payment report history is immutable.")

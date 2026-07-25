@@ -142,7 +142,7 @@ def test_maintenance_message_renders_every_status_in_traditional_chinese(
 
 @pytest.mark.django_db
 @pytest.mark.parametrize(
-    "base_url",
+    "public_base_url",
     [
         "http://rent.example.test",
         "rent.example.test",
@@ -159,9 +159,9 @@ def test_maintenance_message_renders_every_status_in_traditional_chinese(
 def test_maintenance_message_rejects_non_https_public_base_url(
     maintenance_request,
     settings,
-    base_url,
+    public_base_url,
 ):
-    settings.PUBLIC_BASE_URL = base_url
+    settings.PUBLIC_BASE_URL = public_base_url
 
     with pytest.raises(ValueError, match="absolute HTTPS URL"):
         build_maintenance_message(

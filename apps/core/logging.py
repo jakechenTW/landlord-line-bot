@@ -1,5 +1,6 @@
 import logging
 from collections.abc import Mapping
+from typing import Any
 
 
 REDACTED = "[REDACTED]"
@@ -45,59 +46,59 @@ class RedactedLoggedException(Exception):
         self.type_names = type_names
 
 
-def _sanitized(value, *, memo):
+def _sanitized(value: Any, *, memo: dict[int, Any]) -> Any:
     if isinstance(value, BaseException):
         return _exception_label(value)
     if isinstance(value, Mapping):
         identifier = id(value)
         if identifier in memo:
             return memo[identifier]
-        copied = {}
-        memo[identifier] = copied
+        mapping_copy: dict[Any, Any] = {}
+        memo[identifier] = mapping_copy
         for key, item in value.items():
-            copied[key] = (
+            mapping_copy[key] = (
                 REDACTED
                 if _normalized_key(key) in SENSITIVE_KEYS
                 else _sanitized(item, memo=memo)
             )
-        return copied
+        return mapping_copy
     if isinstance(value, list):
         identifier = id(value)
         if identifier in memo:
             return memo[identifier]
-        copied = []
-        memo[identifier] = copied
-        copied.extend(_sanitized(item, memo=memo) for item in value)
-        return copied
+        list_copy: list[Any] = []
+        memo[identifier] = list_copy
+        list_copy.extend(_sanitized(item, memo=memo) for item in value)
+        return list_copy
     if isinstance(value, tuple):
         identifier = id(value)
         if identifier in memo:
             return memo[identifier]
-        placeholder = []
-        memo[identifier] = placeholder
-        copied = tuple(_sanitized(item, memo=memo) for item in value)
-        memo[identifier] = copied
-        return copied
+        tuple_placeholder: list[Any] = []
+        memo[identifier] = tuple_placeholder
+        copied_tuple = tuple(_sanitized(item, memo=memo) for item in value)
+        memo[identifier] = copied_tuple
+        return copied_tuple
     if isinstance(value, (set, frozenset)):
         identifier = id(value)
         if identifier in memo:
             return memo[identifier]
-        placeholder = set()
-        memo[identifier] = placeholder
+        set_placeholder: set[Any] = set()
+        memo[identifier] = set_placeholder
         sanitized_items = (_sanitized(item, memo=memo) for item in value)
-        copied = (
+        copied_set = (
             frozenset(sanitized_items)
             if isinstance(value, frozenset)
             else set(sanitized_items)
         )
-        memo[identifier] = copied
-        return copied
+        memo[identifier] = copied_set
+        return copied_set
     return value
 
 
 class SensitiveValueFilter(logging.Filter):
     def filter(self, record):
-        memo = {}
+        memo: dict[int, Any] = {}
         exc_info = record.exc_info
         if exc_info and len(exc_info) == 3:
             exc_type, exc_value, exc_traceback = exc_info
@@ -123,7 +124,7 @@ class SensitiveValueFilter(logging.Filter):
 class SafeExceptionFormatter(logging.Formatter):
     def formatException(self, exc_info):
         _exc_type, exc_value, exc_traceback = exc_info
-        frames = []
+        frames: list[str] = []
         while exc_traceback is not None:
             frames.append(
                 "  Frame "

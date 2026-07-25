@@ -91,6 +91,9 @@ LIFF_APP_URL = os.environ.get("LIFF_APP_URL", "")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "")
 LINE_CHANNEL_SECRET = os.environ.get("LINE_CHANNEL_SECRET", "")
 LINE_CHANNEL_ACCESS_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "")
+TEST_IDENTITY_ENABLED = (
+    os.environ.get("TEST_IDENTITY_ENABLED", "0") == "1"
+)
 LOGIN_URL = "/app/login"
 
 PRIVATE_FILES_BUCKET = os.environ.get("PRIVATE_FILES_BUCKET")

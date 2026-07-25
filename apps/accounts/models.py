@@ -5,7 +5,7 @@ from django.contrib.auth.models import PermissionsMixin
 from django.db import models
 
 
-class UserManager(BaseUserManager):
+class UserManager(BaseUserManager["User"]):
     def create_user(self, line_subject, password=None, **extra_fields):
         if not line_subject:
             raise ValueError("The LINE subject must be set")

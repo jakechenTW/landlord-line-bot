@@ -14,6 +14,11 @@ urlpatterns = [
     path("app/leases/", include(lease_urls.app_urlpatterns)),
     path("app", dashboard.dashboard, name="app-dashboard"),
     path("app/login", dashboard.liff_login, name="app-liff-login"),
+    path(
+        "app/invitations/accept",
+        leases.accept_invitation_view,
+        name="app-invitation-accept",
+    ),
     path("app/leases/new", leases.create, name="app-lease-create"),
     path("app/leases/<uuid:lease_id>", leases.detail, name="app-lease-detail"),
     path(

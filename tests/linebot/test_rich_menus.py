@@ -78,9 +78,12 @@ def test_menu_payloads_have_exact_labels_https_actions_and_bounds(settings):
         )
 
 
-@pytest.mark.parametrize("base_url", ["", "http://rent.example.test", "//evil.test"])
-def test_menu_payload_rejects_non_https_base(settings, base_url):
-    settings.PUBLIC_BASE_URL = base_url
+@pytest.mark.parametrize(
+    "public_base_url",
+    ["", "http://rent.example.test", "//evil.test"],
+)
+def test_menu_payload_rejects_non_https_base(settings, public_base_url):
+    settings.PUBLIC_BASE_URL = public_base_url
     settings.LIFF_APP_URL = ""
 
     with pytest.raises(LineConfigurationError):

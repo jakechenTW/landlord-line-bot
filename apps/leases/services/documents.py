@@ -1,4 +1,5 @@
 from io import BytesIO
+from typing import Any
 from uuid import uuid4
 
 from django.core.exceptions import ValidationError
@@ -22,7 +23,7 @@ ALLOWED_CONTENT_TYPES = {"application/pdf", "image/jpeg", "image/png"}
 MAX_FILE_SIZE = 10 * 1024 * 1024
 
 
-def _validate_choice(*, value: str, choices: type, field_name: str) -> None:
+def _validate_choice(*, value: str, choices: Any, field_name: str) -> None:
     if value not in choices.values:
         raise ValidationError({field_name: "Unsupported value."})
 
@@ -34,6 +35,8 @@ def _validated_file_bytes(*, file) -> tuple[bytes, str]:
         max_bytes=MAX_FILE_SIZE,
     )
     content_type = getattr(file, "content_type", None)
+    if not isinstance(content_type, str):
+        raise ValidationError({"file": "A content type is required."})
 
     file.seek(0)
     content = file.read(MAX_FILE_SIZE + 1)

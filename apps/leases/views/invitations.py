@@ -29,6 +29,8 @@ def _short_code_attempt_identifiers(request: HttpRequest) -> tuple[str, str]:
     if request.session.session_key is None:
         request.session.save()
     session_key = request.session.session_key
+    if session_key is None:
+        raise RuntimeError("Session key was not created.")
     ip_address = request.META.get("REMOTE_ADDR", "unknown")
     return session_key, ip_address
 

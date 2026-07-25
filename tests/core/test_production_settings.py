@@ -180,6 +180,16 @@ def test_production_settings_reject_malformed_object_storage_endpoint():
     assert "token" not in result.stderr
 
 
+def test_production_settings_fail_fast_when_test_identity_is_enabled():
+    environment = production_environment()
+    environment["TEST_IDENTITY_ENABLED"] = "1"
+
+    result = run_production_import(environment)
+
+    assert result.returncode != 0
+    assert "TEST_IDENTITY_ENABLED" in result.stderr
+
+
 def test_production_settings_reject_common_placeholder_values():
     environment = production_environment()
     environment["DJANGO_ALLOWED_HOSTS"] = "rent.example.com"

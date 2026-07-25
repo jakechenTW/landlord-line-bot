@@ -114,7 +114,7 @@ def test_lease_expiry_message_has_property_days_and_https_action(message_setup):
 
 @pytest.mark.django_db
 @pytest.mark.parametrize(
-    "base_url",
+    "public_base_url",
     [
         "https://rent.example.test?tenant=one",
         "https://rent.example.test#rent",
@@ -126,10 +126,10 @@ def test_lease_expiry_message_has_property_days_and_https_action(message_setup):
 def test_rent_message_rejects_unsafe_public_base_url(
     message_setup,
     settings,
-    base_url,
+    public_base_url,
 ):
     _lease, period, _landlord, _tenant = message_setup
-    settings.PUBLIC_BASE_URL = base_url
+    settings.PUBLIC_BASE_URL = public_base_url
 
     with pytest.raises(ValueError, match="absolute HTTPS URL"):
         build_rent_message(event_type="rent.due", period=period)

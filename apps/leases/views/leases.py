@@ -9,11 +9,19 @@ from django.http import Http404
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils import timezone
-from django.views.decorators.http import require_http_methods, require_POST
+from django.views.decorators.http import (
+    require_GET,
+    require_http_methods,
+    require_POST,
+)
 
 from apps.leases.authorization import require_lease_role
 from apps.leases.models import Lease, LeaseMember
-from apps.leases.services.invitations import issue_invitation
+from apps.leases.services.invitations import (
+    InvitationUnavailable,
+    accept_invitation,
+    issue_invitation,
+)
 from apps.leases.services.leases import create_lease
 
 
@@ -27,12 +35,16 @@ class LeaseForm(forms.Form):
     due_day = forms.IntegerField(min_value=1, max_value=28)
 
     def clean(self):
-        cleaned_data = super().clean()
+        cleaned_data = super().clean() or {}
         starts_on = cleaned_data.get("starts_on")
         ends_on = cleaned_data.get("ends_on")
         if starts_on and ends_on and ends_on < starts_on:
             self.add_error("ends_on", "The lease end date cannot precede the start date.")
         return cleaned_data
+
+
+class InvitationAcceptForm(forms.Form):
+    credential = forms.CharField(max_length=128)
 
 
 def _lease_for_member(*, user, lease_id):
@@ -63,6 +75,7 @@ def create(request):
 
 
 @login_required
+@require_GET
 def detail(request, lease_id):
     lease, membership = _lease_for_member(user=request.user, lease_id=lease_id)
     invitations = []
@@ -104,3 +117,35 @@ def issue_invitation_view(request, lease_id):
     )
     response["Cache-Control"] = "no-store"
     return response
+
+
+@login_required
+@require_http_methods(["GET", "POST"])
+def accept_invitation_view(request):
+    form = InvitationAcceptForm(request.POST or None)
+    if request.method == "GET":
+        return render(
+            request,
+            "leases/invitation_accept.html",
+            {"form": form, "error": ""},
+        )
+    if not form.is_valid():
+        return render(
+            request,
+            "leases/invitation_accept.html",
+            {"form": form, "error": "請輸入邀請碼。"},
+            status=400,
+        )
+    try:
+        membership = accept_invitation(
+            credential=form.cleaned_data["credential"],
+            user=request.user,
+        )
+    except InvitationUnavailable:
+        return render(
+            request,
+            "leases/invitation_accept.html",
+            {"form": form, "error": "邀請碼無效或已失效。"},
+            status=410,
+        )
+    return redirect("app-lease-detail", lease_id=membership.lease_id)

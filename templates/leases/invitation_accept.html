@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+
+{% block title %}接受租約邀請{% endblock %}
+
+{% block content %}
+  <article class="card">
+    <h1>接受租約邀請</h1>
+    {% if error %}<p class="errorlist" role="alert">{{ error }}</p>{% endif %}
+    <form method="post">
+      {% csrf_token %}
+      <label for="{{ form.credential.id_for_label }}">邀請碼</label>
+      {{ form.credential }}
+      <button class="button" type="submit">加入租約</button>
+    </form>
+  </article>
+{% endblock %}

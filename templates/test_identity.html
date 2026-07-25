@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+
+{% block title %}Test identity{% endblock %}
+
+{% block content %}
+  <article class="card">
+    <h1>Test identity</h1>
+    <form method="post">
+      {% csrf_token %}
+      <label for="line-subject">Fixture LINE subject</label>
+      <input id="line-subject" name="line_subject" required>
+      <button class="button" type="submit">Sign in</button>
+    </form>
+  </article>
+{% endblock %}

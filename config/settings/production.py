@@ -7,6 +7,11 @@ from apps.rent.services.proof_crypto import (
     validate_staging_key_configuration,
 )
 
+if os.environ.get("TEST_IDENTITY_ENABLED", "0") == "1":
+    raise ImproperlyConfigured(
+        "Invalid production settings: TEST_IDENTITY_ENABLED"
+    )
+
 
 def _configured(value):
     if not isinstance(value, str) or not value.strip():

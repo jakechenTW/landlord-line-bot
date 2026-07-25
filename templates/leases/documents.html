@@ -20,7 +20,16 @@
         <a href="{% url 'app-lease-document-download' lease.id document.id %}">
           {{ document.original_name|default:"Lease document" }}
         </a>
+        {% if document.is_effective %}<strong>（目前有效）</strong>{% endif %}
       </p>
+      {% if membership.role == 'landlord' and not document.is_effective %}
+        <form method="post">
+          {% csrf_token %}
+          <input type="hidden" name="action" value="mark_effective">
+          <input type="hidden" name="document_id" value="{{ document.id }}">
+          <button class="button" type="submit">設為有效文件</button>
+        </form>
+      {% endif %}
     {% empty %}
       <p>No documents have been uploaded.</p>
     {% endfor %}

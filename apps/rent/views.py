@@ -77,7 +77,7 @@ def _page_context(*, lease, membership, error=""):
         .order_by("-year", "-month")
     )
     for period in periods:
-        period.display_amount = f"{period.amount:,}"
+        setattr(period, "display_amount", f"{period.amount:,}")
     return {
         "lease": lease,
         "membership": membership,
@@ -132,52 +132,61 @@ def periods(request, lease_id):
                 proof_file=form.cleaned_data["proof_file"],
             )
     elif membership.role == LeaseMember.Role.LANDLORD and action == "review":
-        form = ReviewPaymentForm(request.POST)
-        if not form.is_valid():
+        review_form = ReviewPaymentForm(request.POST)
+        if not review_form.is_valid():
             return _invalid(
                 request,
                 lease=lease,
                 membership=membership,
                 message="請檢查審核欄位。",
             )
-        report = _report(lease=lease, report_id=form.cleaned_data["report_id"])
+        report = _report(
+            lease=lease,
+            report_id=review_form.cleaned_data["report_id"],
+        )
 
         def operation():
             return review_payment(
                 report=report,
                 actor=request.user,
-                decision=form.cleaned_data["decision"],
-                note=form.cleaned_data["review_note"],
+                decision=review_form.cleaned_data["decision"],
+                note=review_form.cleaned_data["review_note"],
             )
     elif membership.role == LeaseMember.Role.LANDLORD and action == "change":
-        form = ChangePeriodForm(request.POST)
-        if not form.is_valid():
+        change_form = ChangePeriodForm(request.POST)
+        if not change_form.is_valid():
             return _invalid(
                 request,
                 lease=lease,
                 membership=membership,
                 message="請檢查期別調整欄位。",
             )
-        period = _period(lease=lease, period_id=form.cleaned_data["period_id"])
+        period = _period(
+            lease=lease,
+            period_id=change_form.cleaned_data["period_id"],
+        )
 
         def operation():
             return change_period(
                 period=period,
                 actor=request.user,
-                due_on=form.cleaned_data["due_on"],
-                amount=form.cleaned_data["amount"],
-                paused=form.cleaned_data["paused"],
+                due_on=change_form.cleaned_data["due_on"],
+                amount=change_form.cleaned_data["amount"],
+                paused=change_form.cleaned_data["paused"],
             )
     elif membership.role == LeaseMember.Role.LANDLORD and action == "offline":
-        form = OfflinePaymentForm(request.POST)
-        if not form.is_valid():
+        offline_form = OfflinePaymentForm(request.POST)
+        if not offline_form.is_valid():
             return _invalid(
                 request,
                 lease=lease,
                 membership=membership,
                 message="請檢查付款期別。",
             )
-        period = _period(lease=lease, period_id=form.cleaned_data["period_id"])
+        period = _period(
+            lease=lease,
+            period_id=offline_form.cleaned_data["period_id"],
+        )
 
         def operation():
             return record_offline_payment(

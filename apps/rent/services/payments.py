@@ -192,12 +192,10 @@ def report_payment(*, period, actor, note, proof_file=None):
                 expires_at=now + PROOF_STAGING_TTL,
                 **proof,
             )
-            transaction.on_commit(
-                lambda staging_id=staging.id: finalize_payment_proof(
-                    staging_id=staging_id
-                ),
-                robust=True,
-            )
+            def finalize_staged_proof() -> None:
+                finalize_payment_proof(staging_id=staging.id)
+
+            transaction.on_commit(finalize_staged_proof, robust=True)
 
     report.refresh_from_db()
     return report

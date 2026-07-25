@@ -8,6 +8,7 @@
     <h1>{{ lease.property.name }}</h1>
     <p>{{ lease.property.address }}</p>
     <p>{{ lease.starts_on }} 至 {{ lease.ends_on }}</p>
+    <p><a class="button" href="{% url 'app-lease-documents' lease.id %}">查看租約文件</a></p>
     <p><a class="button" href="{% url 'app-lease-rent' lease.id %}">查看租金</a></p>
     <p><a class="button" href="{% url 'app-maintenance-list' lease.id %}">查看報修</a></p>
   </article>

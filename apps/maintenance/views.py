@@ -218,7 +218,11 @@ def request_list(request, lease_id):
         .order_by("-updated_at", "-created_at")
     )
     for item in requests:
-        item.status_label = STATUS_LABELS[item.status]
+        setattr(
+            item,
+            "status_label",
+            STATUS_LABELS[MaintenanceRequest.Status(item.status)],
+        )
     return render(
         request,
         "maintenance/list.html",
