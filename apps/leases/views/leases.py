@@ -23,6 +23,7 @@ from apps.leases.services.invitations import (
     issue_invitation,
 )
 from apps.leases.services.leases import create_lease
+from apps.leases.views.invitations import short_code_attempt_allowed
 
 
 class LeaseForm(forms.Form):
@@ -135,6 +136,16 @@ def accept_invitation_view(request):
             "leases/invitation_accept.html",
             {"form": form, "error": "請輸入邀請碼。"},
             status=400,
+        )
+    if not short_code_attempt_allowed(request, form.cleaned_data["credential"]):
+        return render(
+            request,
+            "leases/invitation_accept.html",
+            {
+                "form": InvitationAcceptForm(),
+                "error": "邀請碼無效或已失效。",
+            },
+            status=429,
         )
     try:
         membership = accept_invitation(

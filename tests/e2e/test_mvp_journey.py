@@ -1,16 +1,40 @@
 import base64
 import os
+from contextlib import contextmanager
 from unittest.mock import Mock
 
 import pytest
-from playwright.sync_api import expect
+from playwright.sync_api import expect, sync_playwright
 
 from apps.documents.storage import StoredObject
 
 
-os.environ.setdefault("DJANGO_ALLOW_ASYNC_UNSAFE", "true")
-
 pytestmark = pytest.mark.django_db(transaction=True)
+
+
+@contextmanager
+def _allow_django_sync_in_playwright_loop():
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setenv("DJANGO_ALLOW_ASYNC_UNSAFE", "true")
+        yield
+
+
+@pytest.fixture(scope="module")
+def browser():
+    with _allow_django_sync_in_playwright_loop():
+        with sync_playwright() as playwright:
+            instance = playwright.chromium.launch()
+            yield instance
+            instance.close()
+
+
+def test_async_unsafe_scope_restores_the_original_environment(monkeypatch):
+    monkeypatch.delenv("DJANGO_ALLOW_ASYNC_UNSAFE", raising=False)
+
+    assert "DJANGO_ALLOW_ASYNC_UNSAFE" not in os.environ
+    with _allow_django_sync_in_playwright_loop():
+        assert os.environ["DJANGO_ALLOW_ASYNC_UNSAFE"] == "true"
+    assert "DJANGO_ALLOW_ASYNC_UNSAFE" not in os.environ
 
 
 @pytest.fixture

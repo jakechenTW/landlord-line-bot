@@ -5,14 +5,20 @@ from unittest.mock import Mock
 
 import pytest
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import Client
 from django.urls import URLPattern, URLResolver, get_resolver, reverse
 from django.utils import timezone
 
 from apps.documents.storage import StoredObject
-from apps.leases.models import LeaseDocument, LeaseMember
+from apps.leases.models import Invitation, Lease, LeaseDocument, LeaseMember
 from apps.leases.services.invitations import issue_invitation
 from apps.leases.services.leases import create_lease
-from apps.maintenance.models import MaintenanceAttachment, MaintenanceRequest
+from apps.maintenance.models import (
+    MaintenanceAttachment,
+    MaintenanceComment,
+    MaintenanceRequest,
+)
+from apps.rent.models import PaymentReport, RentPeriod
 from apps.rent.services.payments import report_payment
 
 
@@ -83,6 +89,39 @@ def test_every_registered_route_is_explicitly_public_or_in_authorization_matrix(
     covered = set(PROTECTED_ROUTE_ACTIONS) | PUBLIC_ROUTES
 
     assert registered == covered
+
+
+def test_every_declared_action_has_a_unique_executable_matrix_case():
+    executable = {
+        (case.route, case.action)
+        for case in (*GET_CASES, *ACTION_CASES)
+    }
+    declared = {
+        (route, action)
+        for route, actions in PROTECTED_ROUTE_ACTIONS.items()
+        for action in actions
+    }
+
+    assert executable == declared
+    case_ids = [
+        *(f"get:{case.name}" for case in GET_CASES),
+        *(f"post:{case.name}" for case in ACTION_CASES),
+        *(case.case_id for case in METHOD_CASES),
+    ]
+    assert len(case_ids) == len(set(case_ids))
+    method_pairs = [(case.route_key, case.method) for case in METHOD_CASES]
+    assert len(method_pairs) == len(set(method_pairs))
+
+
+def test_every_successful_mutation_case_has_an_outcome_assertion():
+    for case in ACTION_CASES:
+        authenticated_success = any(
+            status in {200, 201, 204, 302}
+            for role, status in case.expected.items()
+            if role != "anonymous"
+        )
+        if authenticated_success:
+            assert case.assert_outcome is not None, case.name
 
 
 @pytest.fixture
@@ -208,6 +247,45 @@ class GetCase:
     route_name: str
     args_key: str | None
     expected: dict[str, int]
+
+    @property
+    def route(self):
+        return GET_CASE_ACTIONS[self.name][0]
+
+    @property
+    def action(self):
+        return GET_CASE_ACTIONS[self.name][1]
+
+
+GET_CASE_ACTIONS = {
+    "dashboard": ("app", "dashboard"),
+    "lease-create": ("app/leases/new", "create"),
+    "lease-detail": ("app/leases/<uuid:lease_id>", "detail"),
+    "invitation-accept": ("app/invitations/accept", "accept"),
+    "documents": ("app/leases/<uuid:lease_id>/documents", "list"),
+    "document-download": (
+        "app/leases/<uuid:lease_id>/documents/<uuid:document_id>/download",
+        "download",
+    ),
+    "rent": ("app/leases/<uuid:lease_id>/rent", "list"),
+    "maintenance-list": (
+        "app/leases/<uuid:lease_id>/maintenance",
+        "list",
+    ),
+    "maintenance-create": (
+        "app/leases/<uuid:lease_id>/maintenance/new",
+        "create",
+    ),
+    "maintenance-detail": (
+        "app/maintenance/<uuid:request_id>",
+        "detail",
+    ),
+    "maintenance-attachment-download": (
+        "app/maintenance/<uuid:request_id>/attachments/"
+        "<uuid:attachment_id>/download",
+        "download",
+    ),
+}
 
 
 GET_CASES = (
@@ -383,6 +461,72 @@ def test_protected_get_authorization_matrix(client, authorization_world, case, r
 class ActionCase:
     name: str
     expected: dict[str, int]
+
+    @property
+    def route(self):
+        return ACTION_CASE_ACTIONS[self.name][0]
+
+    @property
+    def action(self):
+        return ACTION_CASE_ACTIONS[self.name][1]
+
+    @property
+    def assert_outcome(self):
+        return self.name
+
+
+ACTION_CASE_ACTIONS = {
+    "lease-create": ("app/leases/new", "create"),
+    "app-invitation-issue": (
+        "app/leases/<uuid:lease_id>/invitations",
+        "issue",
+    ),
+    "app-invitation-accept": ("app/invitations/accept", "accept"),
+    "api-invitation-issue": (
+        "api/leases/<uuid:lease_id>/invitations",
+        "issue",
+    ),
+    "api-invitation-revoke": (
+        "api/leases/invitations/<uuid:invitation_id>/revoke",
+        "revoke",
+    ),
+    "api-invitation-accept": (
+        "api/leases/invitations/accept",
+        "accept",
+    ),
+    "document-upload": (
+        "app/leases/<uuid:lease_id>/documents",
+        "upload",
+    ),
+    "document-mark-effective": (
+        "app/leases/<uuid:lease_id>/documents",
+        "mark_effective",
+    ),
+    "rent-report": ("app/leases/<uuid:lease_id>/rent", "report"),
+    "rent-review": ("app/leases/<uuid:lease_id>/rent", "review"),
+    "rent-change": ("app/leases/<uuid:lease_id>/rent", "change"),
+    "rent-offline": ("app/leases/<uuid:lease_id>/rent", "offline"),
+    "maintenance-create": (
+        "app/leases/<uuid:lease_id>/maintenance/new",
+        "create",
+    ),
+    "maintenance-comment": (
+        "app/maintenance/<uuid:request_id>",
+        "comment",
+    ),
+    "maintenance-attachment": (
+        "app/maintenance/<uuid:request_id>",
+        "attachment",
+    ),
+    "maintenance-transition": (
+        "app/maintenance/<uuid:request_id>",
+        "transition",
+    ),
+    "maintenance-reopen": (
+        "app/maintenance/<uuid:request_id>",
+        "reopen",
+    ),
+}
 
 
 PARTY_ACTION_EXPECTED = {
@@ -650,6 +794,136 @@ def _action_request(client, world, action):
     )
 
 
+def _assert_successful_action_outcome(*, case, role, response, world):
+    action = case.assert_outcome
+    actor = world["users"][role]
+    lease = world["lease"]
+
+    def lease_detail(lease_id):
+        return reverse("app-lease-detail", args=[lease_id])
+
+    lease_documents = reverse("app-lease-documents", args=[lease.id])
+    lease_rent = reverse("app-lease-rent", args=[lease.id])
+
+    if action == "lease-create":
+        created = Lease.objects.get(property__name="新授權測試宅")
+        assert response.url == lease_detail(created.id)
+        assert LeaseMember.objects.active().filter(
+            lease=created,
+            user=actor,
+            role=LeaseMember.Role.LANDLORD,
+        ).exists()
+    elif action in {"app-invitation-issue", "api-invitation-issue"}:
+        invitations = Invitation.objects.filter(lease=lease).exclude(
+            id=world["invitation"].invitation_id
+        )
+        assert invitations.count() == 1
+        created = invitations.get()
+        assert created.created_by == actor
+        if action == "app-invitation-issue":
+            assert response["Cache-Control"] == "no-store"
+        else:
+            assert response.json()["invitation_id"] == str(created.id)
+    elif action in {"app-invitation-accept", "api-invitation-accept"}:
+        membership = LeaseMember.objects.active().get(lease=lease, user=actor)
+        assert membership.role == LeaseMember.Role.TENANT
+        if action == "app-invitation-accept":
+            assert response.url == lease_detail(lease.id)
+        else:
+            assert response.json() == {"member_id": str(membership.id)}
+    elif action == "api-invitation-revoke":
+        invitation = Invitation.objects.get(
+            id=world["invitation"].invitation_id
+        )
+        assert invitation.revoked_at is not None
+        assert response.content == b""
+    elif action == "document-upload":
+        assert response.url == lease_documents
+        assert LeaseDocument.objects.filter(
+            lease=lease,
+            version=2,
+            created_by=actor,
+        ).exists()
+    elif action == "document-mark-effective":
+        assert response.url == lease_documents
+        world["document"].refresh_from_db()
+        assert world["document"].is_effective is True
+    elif action == "rent-report":
+        assert response.url == lease_rent
+        period = RentPeriod.objects.get(id=world["periods"][0].id)
+        report = PaymentReport.objects.get(period=period)
+        assert period.status == RentPeriod.Status.PENDING_CONFIRMATION
+        assert report.submitted_by == actor
+        assert report.note == "已付款"
+    elif action == "rent-review":
+        assert response.url == lease_rent
+        world["report"].refresh_from_db()
+        world["periods"][1].refresh_from_db()
+        assert world["report"].status == PaymentReport.Status.CONFIRMED
+        assert world["report"].reviewed_by == actor
+        assert world["periods"][1].status == RentPeriod.Status.PAID
+    elif action == "rent-change":
+        assert response.url == lease_rent
+        world["periods"][2].refresh_from_db()
+        assert world["periods"][2].due_on == date(2026, 10, 6)
+        assert world["periods"][2].amount == 18_000
+        assert world["periods"][2].reminders_paused is False
+    elif action == "rent-offline":
+        assert response.url == lease_rent
+        world["periods"][3].refresh_from_db()
+        assert world["periods"][3].status == RentPeriod.Status.PAID
+    elif action == "maintenance-create":
+        created = MaintenanceRequest.objects.get(title="浴室漏水")
+        assert created.created_by == actor
+        assert response.url == reverse(
+            "app-maintenance-detail",
+            args=[created.id],
+        )
+    elif action == "maintenance-comment":
+        comment = MaintenanceComment.objects.get(
+            request=world["maintenance_request"]
+        )
+        assert comment.author == actor
+        assert comment.body == "已收到，正在安排。"
+        assert response.url == reverse(
+            "app-maintenance-detail",
+            args=[world["maintenance_request"].id],
+        )
+    elif action == "maintenance-attachment":
+        attachments = MaintenanceAttachment.objects.filter(
+            request=world["maintenance_request"]
+        ).exclude(id=world["attachment"].id)
+        assert attachments.count() == 1
+        assert attachments.get().uploaded_by == actor
+        assert response.url == reverse(
+            "app-maintenance-detail",
+            args=[world["maintenance_request"].id],
+        )
+    elif action == "maintenance-transition":
+        world["maintenance_request"].refresh_from_db()
+        assert world["maintenance_request"].status == (
+            MaintenanceRequest.Status.ACCEPTED
+        )
+        assert response.url == reverse(
+            "app-maintenance-detail",
+            args=[world["maintenance_request"].id],
+        )
+    elif action == "maintenance-reopen":
+        world["completed_request"].refresh_from_db()
+        expected = (
+            MaintenanceRequest.Status.CLOSED
+            if role == "landlord"
+            else MaintenanceRequest.Status.PENDING
+        )
+        assert world["completed_request"].status == expected
+        assert response.url == reverse(
+            "app-maintenance-detail",
+            args=[world["completed_request"].id],
+        )
+    else:
+        raise AssertionError(f"Missing outcome assertion for {action}")
+
+
 @pytest.mark.parametrize("case", ACTION_CASES, ids=lambda case: case.name)
 @pytest.mark.parametrize(
     "role",
@@ -669,6 +943,13 @@ def test_protected_post_authorization_matrix(
     assert response.status_code == case.expected[role]
     if role == "anonymous":
         assert response.url.startswith("/app/login?")
+    elif response.status_code in {200, 201, 204, 302}:
+        _assert_successful_action_outcome(
+            case=case,
+            role=role,
+            response=response,
+            world=authorization_world,
+        )
 
 
 def test_landlord_can_mark_document_effective_through_real_ui(
@@ -753,9 +1034,19 @@ def _protected_urls(world):
     }
 
 
-@pytest.mark.parametrize(
-    ("route_key", "method"),
-    (
+@dataclass(frozen=True)
+class MethodCase:
+    route_key: str
+    method: str
+
+    @property
+    def case_id(self):
+        return f"method:{self.route_key}:{self.method}"
+
+
+METHOD_CASES = tuple(
+    MethodCase(route_key, method)
+    for route_key, method in (
         ("dashboard", "post"),
         ("lease-create", "put"),
         ("lease-detail", "post"),
@@ -771,17 +1062,21 @@ def _protected_urls(world):
         ("maintenance-create", "put"),
         ("maintenance-detail", "put"),
         ("maintenance-download", "post"),
-    ),
+    )
 )
+
+
+@pytest.mark.parametrize("case", METHOD_CASES, ids=lambda case: case.case_id)
 def test_protected_routes_reject_unsupported_methods(
     client,
     authorization_world,
-    route_key,
-    method,
+    case,
 ):
     client.force_login(authorization_world["users"]["landlord"])
 
-    response = getattr(client, method)(_protected_urls(authorization_world)[route_key])
+    response = getattr(client, case.method)(
+        _protected_urls(authorization_world)[case.route_key]
+    )
 
     assert response.status_code == 405
 
@@ -883,6 +1178,35 @@ def test_test_identity_endpoint_does_not_create_unknown_users(client):
     )
 
     assert response.status_code == 404
+
+
+def test_test_identity_requires_csrf_token(authorization_world):
+    csrf_client = Client(enforce_csrf_checks=True)
+    url = reverse("test-identity")
+
+    rejected = csrf_client.post(
+        url,
+        {
+            "line_subject": (
+                authorization_world["users"]["tenant"].line_subject
+            )
+        },
+    )
+    page = csrf_client.get(url)
+    token = page.cookies["csrftoken"].value
+    accepted = csrf_client.post(
+        url,
+        {
+            "line_subject": (
+                authorization_world["users"]["tenant"].line_subject
+            ),
+            "csrfmiddlewaretoken": token,
+        },
+    )
+
+    assert rejected.status_code == 403
+    assert accepted.status_code == 302
+    assert accepted.url == reverse("app-dashboard")
 
 
 def test_authenticated_user_accepts_invitation_through_real_form(

@@ -35,6 +35,14 @@ def _short_code_attempt_identifiers(request: HttpRequest) -> tuple[str, str]:
     return session_key, ip_address
 
 
+def short_code_attempt_allowed(request: HttpRequest, credential: str) -> bool:
+    if not is_short_code_credential(credential):
+        return True
+
+    session_key, ip_address = _short_code_attempt_identifiers(request)
+    return consume_short_code_attempt(session_key=session_key, ip_address=ip_address)
+
+
 @login_required
 @require_POST
 def issue(request: HttpRequest, lease_id) -> JsonResponse:
@@ -78,11 +86,8 @@ def accept(request: HttpRequest) -> JsonResponse:
     if not isinstance(credential, str) or not credential:
         return JsonResponse({"detail": "credential is required."}, status=400)
 
-    is_short_code = is_short_code_credential(credential)
-    if is_short_code:
-        session_key, ip_address = _short_code_attempt_identifiers(request)
-        if not consume_short_code_attempt(session_key=session_key, ip_address=ip_address):
-            return JsonResponse({"detail": "Too many invitation attempts."}, status=429)
+    if not short_code_attempt_allowed(request, credential):
+        return JsonResponse({"detail": "Invitation is unavailable."}, status=429)
 
     try:
         member = accept_invitation(credential=credential, user=request.user)
