@@ -1,0 +1,203 @@
+services:
+  web:
+    image: "${APP_IMAGE:?Set APP_IMAGE to an immutable image tag or digest}"
+    environment:
+      DJANGO_SETTINGS_MODULE: config.settings.production
+      DJANGO_SECRET_KEY: "${DJANGO_SECRET_KEY:?Set DJANGO_SECRET_KEY}"
+      DJANGO_DEBUG: "0"
+      DJANGO_ALLOWED_HOSTS: "${DJANGO_ALLOWED_HOSTS:?Set DJANGO_ALLOWED_HOSTS}"
+      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:?Set PUBLIC_BASE_URL}"
+      LIFF_APP_URL: "${LIFF_APP_URL:?Set LIFF_APP_URL}"
+      LINE_LOGIN_CHANNEL_ID: "${LINE_LOGIN_CHANNEL_ID:?Set LINE_LOGIN_CHANNEL_ID}"
+      LINE_LIFF_ID: "${LINE_LIFF_ID:?Set LINE_LIFF_ID}"
+      LINE_CHANNEL_SECRET: "${LINE_CHANNEL_SECRET:?Set LINE_CHANNEL_SECRET}"
+      LINE_CHANNEL_ACCESS_TOKEN: "${LINE_CHANNEL_ACCESS_TOKEN:?Set LINE_CHANNEL_ACCESS_TOKEN}"
+      DATABASE_URL: "${DATABASE_URL:?Set DATABASE_URL}"
+      CELERY_BROKER_URL: "${CELERY_BROKER_URL:?Set CELERY_BROKER_URL}"
+      CELERY_RESULT_BACKEND: "${CELERY_RESULT_BACKEND:?Set CELERY_RESULT_BACKEND}"
+      PRIVATE_FILES_BUCKET: "${PRIVATE_FILES_BUCKET:?Set PRIVATE_FILES_BUCKET}"
+      PRIVATE_FILES_ENDPOINT_URL: "${PRIVATE_FILES_ENDPOINT_URL:-}"
+      PRIVATE_FILES_REGION: "${PRIVATE_FILES_REGION:?Set PRIVATE_FILES_REGION}"
+      PRIVATE_FILES_ACCESS_KEY_ID: "${PRIVATE_FILES_ACCESS_KEY_ID:?Set PRIVATE_FILES_ACCESS_KEY_ID}"
+      PRIVATE_FILES_SECRET_ACCESS_KEY: "${PRIVATE_FILES_SECRET_ACCESS_KEY:?Set PRIVATE_FILES_SECRET_ACCESS_KEY}"
+      PAYMENT_PROOF_STAGING_ACTIVE_KEY_VERSION: "${PAYMENT_PROOF_STAGING_ACTIVE_KEY_VERSION:?Set PAYMENT_PROOF_STAGING_ACTIVE_KEY_VERSION}"
+      PAYMENT_PROOF_STAGING_KEYS: "${PAYMENT_PROOF_STAGING_KEYS:?Set PAYMENT_PROOF_STAGING_KEYS}"
+    ports:
+      - "127.0.0.1:${WEB_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "manage.py", "readiness"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+
+  worker:
+    image: "${APP_IMAGE:?Set APP_IMAGE to an immutable image tag or digest}"
+    command: ["celery", "-A", "config", "worker", "-l", "INFO"]
+    environment:
+      DJANGO_SETTINGS_MODULE: config.settings.production
+      DJANGO_SECRET_KEY: "${DJANGO_SECRET_KEY:?Set DJANGO_SECRET_KEY}"
+      DJANGO_DEBUG: "0"
+      DJANGO_ALLOWED_HOSTS: "${DJANGO_ALLOWED_HOSTS:?Set DJANGO_ALLOWED_HOSTS}"
+      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:?Set PUBLIC_BASE_URL}"
+      LIFF_APP_URL: "${LIFF_APP_URL:?Set LIFF_APP_URL}"
+      LINE_LOGIN_CHANNEL_ID: "${LINE_LOGIN_CHANNEL_ID:?Set LINE_LOGIN_CHANNEL_ID}"
+      LINE_LIFF_ID: "${LINE_LIFF_ID:?Set LINE_LIFF_ID}"
+      LINE_CHANNEL_SECRET: "${LINE_CHANNEL_SECRET:?Set LINE_CHANNEL_SECRET}"
+      LINE_CHANNEL_ACCESS_TOKEN: "${LINE_CHANNEL_ACCESS_TOKEN:?Set LINE_CHANNEL_ACCESS_TOKEN}"
+      DATABASE_URL: "${DATABASE_URL:?Set DATABASE_URL}"
+      CELERY_BROKER_URL: "${CELERY_BROKER_URL:?Set CELERY_BROKER_URL}"
+      CELERY_RESULT_BACKEND: "${CELERY_RESULT_BACKEND:?Set CELERY_RESULT_BACKEND}"
+      PRIVATE_FILES_BUCKET: "${PRIVATE_FILES_BUCKET:?Set PRIVATE_FILES_BUCKET}"
+      PRIVATE_FILES_ENDPOINT_URL: "${PRIVATE_FILES_ENDPOINT_URL:-}"
+      PRIVATE_FILES_REGION: "${PRIVATE_FILES_REGION:?Set PRIVATE_FILES_REGION}"
+      PRIVATE_FILES_ACCESS_KEY_ID: "${PRIVATE_FILES_ACCESS_KEY_ID:?Set PRIVATE_FILES_ACCESS_KEY_ID}"
+      PRIVATE_FILES_SECRET_ACCESS_KEY: "${PRIVATE_FILES_SECRET_ACCESS_KEY:?Set PRIVATE_FILES_SECRET_ACCESS_KEY}"
+      PAYMENT_PROOF_STAGING_ACTIVE_KEY_VERSION: "${PAYMENT_PROOF_STAGING_ACTIVE_KEY_VERSION:?Set PAYMENT_PROOF_STAGING_ACTIVE_KEY_VERSION}"
+      PAYMENT_PROOF_STAGING_KEYS: "${PAYMENT_PROOF_STAGING_KEYS:?Set PAYMENT_PROOF_STAGING_KEYS}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  beat:
+    image: "${APP_IMAGE:?Set APP_IMAGE to an immutable image tag or digest}"
+    command:
+      - celery
+      - -A
+      - config
+      - beat
+      - -l
+      - INFO
+      - --schedule
+      - /app/run/celery/celerybeat-schedule
+    environment:
+      DJANGO_SETTINGS_MODULE: config.settings.production
+      DJANGO_SECRET_KEY: "${DJANGO_SECRET_KEY:?Set DJANGO_SECRET_KEY}"
+      DJANGO_DEBUG: "0"
+      DJANGO_ALLOWED_HOSTS: "${DJANGO_ALLOWED_HOSTS:?Set DJANGO_ALLOWED_HOSTS}"
+      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:?Set PUBLIC_BASE_URL}"
+      LIFF_APP_URL: "${LIFF_APP_URL:?Set LIFF_APP_URL}"
+      LINE_LOGIN_CHANNEL_ID: "${LINE_LOGIN_CHANNEL_ID:?Set LINE_LOGIN_CHANNEL_ID}"
+      LINE_LIFF_ID: "${LINE_LIFF_ID:?Set LINE_LIFF_ID}"
+      LINE_CHANNEL_SECRET: "${LINE_CHANNEL_SECRET:?Set LINE_CHANNEL_SECRET}"
+      LINE_CHANNEL_ACCESS_TOKEN: "${LINE_CHANNEL_ACCESS_TOKEN:?Set LINE_CHANNEL_ACCESS_TOKEN}"
+      DATABASE_URL: "${DATABASE_URL:?Set DATABASE_URL}"
+      CELERY_BROKER_URL: "${CELERY_BROKER_URL:?Set CELERY_BROKER_URL}"
+      CELERY_RESULT_BACKEND: "${CELERY_RESULT_BACKEND:?Set CELERY_RESULT_BACKEND}"
+      PRIVATE_FILES_BUCKET: "${PRIVATE_FILES_BUCKET:?Set PRIVATE_FILES_BUCKET}"
+      PRIVATE_FILES_ENDPOINT_URL: "${PRIVATE_FILES_ENDPOINT_URL:-}"
+      PRIVATE_FILES_REGION: "${PRIVATE_FILES_REGION:?Set PRIVATE_FILES_REGION}"
+      PRIVATE_FILES_ACCESS_KEY_ID: "${PRIVATE_FILES_ACCESS_KEY_ID:?Set PRIVATE_FILES_ACCESS_KEY_ID}"
+      PRIVATE_FILES_SECRET_ACCESS_KEY: "${PRIVATE_FILES_SECRET_ACCESS_KEY:?Set PRIVATE_FILES_SECRET_ACCESS_KEY}"
+      PAYMENT_PROOF_STAGING_ACTIVE_KEY_VERSION: "${PAYMENT_PROOF_STAGING_ACTIVE_KEY_VERSION:?Set PAYMENT_PROOF_STAGING_ACTIVE_KEY_VERSION}"
+      PAYMENT_PROOF_STAGING_KEYS: "${PAYMENT_PROOF_STAGING_KEYS:?Set PAYMENT_PROOF_STAGING_KEYS}"
+    volumes:
+      - celery-beat-data:/app/run/celery
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:17.10-bookworm
+    environment:
+      POSTGRES_DB: "${POSTGRES_DB:?Set POSTGRES_DB}"
+      POSTGRES_USER: "${POSTGRES_USER:?Set POSTGRES_USER}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  redis:
+    image: redis:7.4.9-alpine3.21
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  minio:
+    image: quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z
+    command: ["server", "/data"]
+    environment:
+      MINIO_ROOT_USER: "${MINIO_ROOT_USER:?Set MINIO_ROOT_USER}"
+      MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD}"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test:
+        - CMD
+        - curl
+        - --fail
+        - http://localhost:9000/minio/health/live
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  minio-init:
+    image: minio/mc:RELEASE.2025-08-13T08-35-41Z-cpuv1
+    environment:
+      MINIO_ROOT_USER: "${MINIO_ROOT_USER:?Set MINIO_ROOT_USER}"
+      MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD}"
+      PRIVATE_FILES_BUCKET: "${PRIVATE_FILES_BUCKET:?Set PRIVATE_FILES_BUCKET}"
+      PRIVATE_FILES_ACCESS_KEY_ID: "${PRIVATE_FILES_ACCESS_KEY_ID:?Set PRIVATE_FILES_ACCESS_KEY_ID}"
+      PRIVATE_FILES_SECRET_ACCESS_KEY: "${PRIVATE_FILES_SECRET_ACCESS_KEY:?Set PRIVATE_FILES_SECRET_ACCESS_KEY}"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER"
+        "$$MINIO_ROOT_PASSWORD" &&
+        mc mb --ignore-existing "local/$$PRIVATE_FILES_BUCKET" &&
+        mc anonymous set none "local/$$PRIVATE_FILES_BUCKET" &&
+        printf '%s\n'
+        '{"Version":"2012-10-17","Statement":['
+        '{"Effect":"Allow","Action":["s3:GetBucketLocation","s3:ListBucket"],'
+        '"Resource":["arn:aws:s3:::'"$$PRIVATE_FILES_BUCKET"'"]},'
+        '{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","s3:DeleteObject"],'
+        '"Resource":["arn:aws:s3:::'"$$PRIVATE_FILES_BUCKET"'/*"]}]}'
+        > /tmp/private-files-policy.json &&
+        mc admin policy create local private-files
+        /tmp/private-files-policy.json &&
+        (mc admin user info local "$$PRIVATE_FILES_ACCESS_KEY_ID"
+        > /dev/null 2>&1 ||
+        mc admin user add local "$$PRIVATE_FILES_ACCESS_KEY_ID"
+        "$$PRIVATE_FILES_SECRET_ACCESS_KEY") &&
+        mc admin policy attach local private-files
+        --user "$$PRIVATE_FILES_ACCESS_KEY_ID"
+    depends_on:
+      minio:
+        condition: service_healthy
+    restart: "no"
+
+volumes:
+  postgres-data:
+  redis-data:
+  minio-data:
+  celery-beat-data:

@@ -34,7 +34,12 @@ def s3_client():
         region_name=settings.PRIVATE_FILES_REGION,
         aws_access_key_id=settings.PRIVATE_FILES_ACCESS_KEY_ID,
         aws_secret_access_key=settings.PRIVATE_FILES_SECRET_ACCESS_KEY,
-        config=Config(signature_version="s3v4"),
+        config=Config(
+            signature_version="s3v4",
+            connect_timeout=2,
+            read_timeout=3,
+            retries={"max_attempts": 2, "mode": "standard"},
+        ),
     )
 
 

@@ -4,12 +4,15 @@ from pathlib import Path
 
 import dj_database_url
 from celery.schedules import crontab
+from django.core.exceptions import ImproperlyConfigured
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 
 SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY")
 if not SECRET_KEY:
-    raise RuntimeError("DJANGO_SECRET_KEY environment variable is required")
+    raise ImproperlyConfigured(
+        "DJANGO_SECRET_KEY environment variable is required"
+    )
 DEBUG = os.environ.get("DJANGO_DEBUG", "0") == "1"
 ALLOWED_HOSTS = os.environ.get("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1").split(",")
 
@@ -99,9 +102,13 @@ PRIVATE_FILES_SECRET_ACCESS_KEY = os.environ.get("PRIVATE_FILES_SECRET_ACCESS_KE
 try:
     PAYMENT_PROOF_STAGING_KEYS = json.loads(os.environ.get("PAYMENT_PROOF_STAGING_KEYS", "{}"))
 except json.JSONDecodeError as error:
-    raise RuntimeError("PAYMENT_PROOF_STAGING_KEYS must be a JSON object") from error
+    raise ImproperlyConfigured(
+        "PAYMENT_PROOF_STAGING_KEYS must be a JSON object"
+    ) from error
 if not isinstance(PAYMENT_PROOF_STAGING_KEYS, dict):
-    raise RuntimeError("PAYMENT_PROOF_STAGING_KEYS must be a JSON object")
+    raise ImproperlyConfigured(
+        "PAYMENT_PROOF_STAGING_KEYS must be a JSON object"
+    )
 PAYMENT_PROOF_STAGING_ACTIVE_KEY_VERSION = os.environ.get(
     "PAYMENT_PROOF_STAGING_ACTIVE_KEY_VERSION", ""
 )
