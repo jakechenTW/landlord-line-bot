@@ -1,0 +1,273 @@
+from datetime import timedelta
+from uuid import UUID
+
+import pytest
+from django.utils import timezone
+
+from apps.linebot.client import PermanentLineError, TemporaryLineError
+from apps.notifications.models import NotificationDelivery
+from apps.notifications.services.outbox import CLAIM_LEASE_DURATION, enqueue_notification
+from apps.notifications.tasks import (
+    RETRY_DELAYS,
+    build_delivery_messages,
+    deliver_notification,
+    deliver_pending_notifications,
+)
+
+
+@pytest.fixture
+def recipient(django_user_model):
+    return django_user_model.objects.create_user(
+        line_subject="U-notification-recipient", display_name="收件人"
+    )
+
+
+@pytest.fixture
+def delivery(recipient):
+    item = enqueue_notification(
+        unique_key="payment:report-1:reported:recipient",
+        recipient=recipient,
+        event_type="payment.reported",
+        payload={
+            "lease_id": "lease-secret-id",
+            "period_id": "period-secret-id",
+            "report_id": "report-secret-id",
+        },
+        available_at=timezone.now() - timedelta(minutes=1),
+    )
+    item.status = NotificationDelivery.Status.PROCESSING
+    item.claimed_at = timezone.now()
+    item.save(update_fields=["status", "claimed_at"])
+    return item
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("event_type", "expected"),
+    [
+        ("payment.reported", "房客已回報本期租金付款，請登入查看並確認。"),
+        ("payment.confirmed", "房東已確認收到本期租金。"),
+        ("payment.returned", "房東已退回本期付款回報，請登入查看並重新處理。"),
+    ],
+)
+def test_payment_events_map_to_safe_traditional_chinese_text(
+    delivery, event_type, expected
+):
+    delivery.event_type = event_type
+    delivery.payload = {"proof_storage_key": "secret-proof", "note": "private-note"}
+
+    assert build_delivery_messages(delivery) == [{"type": "text", "text": expected}]
+    assert "secret" not in expected
+    assert "private" not in expected
+
+
+@pytest.mark.django_db
+def test_success_marks_sent_and_clears_claim(delivery, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        "apps.notifications.tasks.push_message", lambda **kwargs: calls.append(kwargs)
+    )
+
+    deliver_notification(delivery.id)
+
+    delivery.refresh_from_db()
+    assert delivery.status == NotificationDelivery.Status.SENT
+    assert delivery.attempts == 1
+    assert delivery.sent_at is not None
+    assert delivery.claimed_at is None
+    assert delivery.last_error == ""
+    assert calls[0]["line_subject"] == delivery.recipient.line_subject
+    UUID(calls[0]["retry_key"])
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("prior_attempts", "delay"),
+    list(enumerate(RETRY_DELAYS[:4])),
+)
+def test_temporary_failures_use_exact_backoff_and_clear_claim(
+    delivery, monkeypatch, prior_attempts, delay
+):
+    now = timezone.now()
+    delivery.attempts = prior_attempts
+    delivery.save(update_fields=["attempts"])
+    monkeypatch.setattr("apps.notifications.tasks.timezone.now", lambda: now)
+    monkeypatch.setattr(
+        "apps.notifications.tasks.push_message",
+        lambda **_kwargs: (_ for _ in ()).throw(TemporaryLineError("transport_error")),
+    )
+
+    deliver_notification(delivery.id)
+
+    delivery.refresh_from_db()
+    assert delivery.status == NotificationDelivery.Status.PENDING
+    assert delivery.attempts == prior_attempts + 1
+    assert delivery.available_at == now + delay
+    assert delivery.claimed_at is None
+    assert delivery.last_error == "temporary_line_error"
+
+
+@pytest.mark.django_db
+def test_fifth_temporary_failure_is_terminal(delivery, monkeypatch):
+    delivery.attempts = 4
+    delivery.save(update_fields=["attempts"])
+    monkeypatch.setattr(
+        "apps.notifications.tasks.push_message",
+        lambda **_kwargs: (_ for _ in ()).throw(TemporaryLineError("transport_error")),
+    )
+
+    deliver_notification(delivery.id)
+
+    delivery.refresh_from_db()
+    assert delivery.status == NotificationDelivery.Status.FAILED
+    assert delivery.attempts == 5
+    assert delivery.claimed_at is None
+    assert delivery.last_error == "retry_limit_reached"
+
+
+@pytest.mark.django_db
+def test_permanent_failure_is_terminal_and_sanitized(delivery, monkeypatch):
+    monkeypatch.setattr(
+        "apps.notifications.tasks.push_message",
+        lambda **_kwargs: (_ for _ in ()).throw(
+            PermanentLineError("sensitive server response")
+        ),
+    )
+
+    deliver_notification(delivery.id)
+
+    delivery.refresh_from_db()
+    assert delivery.status == NotificationDelivery.Status.FAILED
+    assert delivery.attempts == 1
+    assert delivery.claimed_at is None
+    assert delivery.last_error == "permanent_line_error"
+
+
+@pytest.mark.django_db
+def test_inactive_recipient_fails_without_calling_line(delivery, monkeypatch):
+    delivery.recipient.is_active = False
+    delivery.recipient.save(update_fields=["is_active"])
+    push = monkeypatch.setattr(
+        "apps.notifications.tasks.push_message",
+        lambda **_kwargs: pytest.fail("LINE must not be called"),
+    )
+
+    deliver_notification(delivery.id)
+
+    delivery.refresh_from_db()
+    assert delivery.status == NotificationDelivery.Status.FAILED
+    assert delivery.claimed_at is None
+    assert delivery.last_error == "inactive_recipient"
+    assert push is None
+
+
+@pytest.mark.django_db
+def test_retry_key_is_stable_after_ambiguous_timeout_and_reclaim(delivery, monkeypatch):
+    keys = []
+
+    def temporary(**kwargs):
+        keys.append(kwargs["retry_key"])
+        raise TemporaryLineError("timeout")
+
+    monkeypatch.setattr("apps.notifications.tasks.push_message", temporary)
+    deliver_notification(delivery.id)
+    delivery.refresh_from_db()
+    delivery.status = NotificationDelivery.Status.PROCESSING
+    delivery.claimed_at = timezone.now()
+    delivery.save(update_fields=["status", "claimed_at"])
+    monkeypatch.setattr("apps.notifications.tasks.push_message", lambda **kwargs: keys.append(kwargs["retry_key"]))
+
+    deliver_notification(delivery.id)
+
+    assert keys[0] == keys[1]
+    UUID(keys[0])
+
+
+@pytest.mark.django_db
+def test_terminal_delivery_is_idempotent(delivery, monkeypatch):
+    delivery.status = NotificationDelivery.Status.SENT
+    delivery.sent_at = timezone.now()
+    delivery.claimed_at = None
+    delivery.save(update_fields=["status", "sent_at", "claimed_at"])
+    monkeypatch.setattr(
+        "apps.notifications.tasks.push_message",
+        lambda **_kwargs: pytest.fail("LINE must not be called"),
+    )
+
+    assert deliver_notification(delivery.id) == "already_terminal"
+
+
+@pytest.mark.django_db
+def test_old_worker_cannot_overwrite_newer_claim(delivery, monkeypatch):
+    newer_claim = delivery.claimed_at + timedelta(seconds=1)
+
+    def reclaim_during_http(**_kwargs):
+        NotificationDelivery.objects.filter(pk=delivery.pk).update(claimed_at=newer_claim)
+
+    monkeypatch.setattr("apps.notifications.tasks.push_message", reclaim_during_http)
+
+    assert deliver_notification(delivery.id) == "claim_lost"
+
+    delivery.refresh_from_db()
+    assert delivery.status == NotificationDelivery.Status.PROCESSING
+    assert delivery.claimed_at == newer_claim
+    assert delivery.attempts == 0
+
+
+@pytest.mark.django_db
+def test_unexpected_worker_crash_leaves_processing_for_stale_reclaim(
+    delivery, monkeypatch
+):
+    monkeypatch.setattr(
+        "apps.notifications.tasks.push_message",
+        lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("worker crashed")),
+    )
+
+    with pytest.raises(RuntimeError, match="worker crashed"):
+        deliver_notification(delivery.id)
+
+    delivery.refresh_from_db()
+    assert delivery.status == NotificationDelivery.Status.PROCESSING
+    assert delivery.attempts == 0
+    assert delivery.claimed_at is not None
+
+
+@pytest.mark.django_db
+def test_batch_claims_via_outbox_and_continues_after_unexpected_error(
+    recipient, monkeypatch
+):
+    now = timezone.now()
+    first = enqueue_notification(
+        unique_key="batch-first",
+        recipient=recipient,
+        event_type="payment.reported",
+        payload={},
+        available_at=now - timedelta(minutes=2),
+    )
+    second = enqueue_notification(
+        unique_key="batch-second",
+        recipient=recipient,
+        event_type="payment.confirmed",
+        payload={},
+        available_at=now - timedelta(minutes=1),
+    )
+    calls = []
+
+    def push(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise RuntimeError("unexpected")
+
+    monkeypatch.setattr("apps.notifications.tasks.push_message", push)
+
+    assert deliver_pending_notifications(limit=10) == {
+        "claimed": 2,
+        "processed": 1,
+        "errors": 1,
+    }
+
+    first.refresh_from_db()
+    second.refresh_from_db()
+    assert first.status == NotificationDelivery.Status.PROCESSING
+    assert first.claimed_at > now - CLAIM_LEASE_DURATION
+    assert second.status == NotificationDelivery.Status.SENT

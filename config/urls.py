@@ -3,9 +3,11 @@ from django.urls import include, path
 from apps.core.views import healthz
 from apps.leases import urls as lease_urls
 from apps.leases.views import dashboard, leases
+from apps.linebot.views import webhook
 
 urlpatterns = [
     path("healthz", healthz),
+    path("webhooks/line", webhook, name="line-webhook"),
     path("api/auth/", include("apps.accounts.urls")),
     path("api/leases/", include("apps.leases.urls")),
     path("app/leases/", include(lease_urls.app_urlpatterns)),

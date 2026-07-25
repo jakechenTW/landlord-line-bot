@@ -81,6 +81,8 @@ AUTH_USER_MODEL = "accounts.User"
 LINE_LOGIN_CHANNEL_ID = os.environ.get("LINE_LOGIN_CHANNEL_ID", "")
 LINE_LIFF_ID = os.environ.get("LINE_LIFF_ID", "")
 LIFF_APP_URL = os.environ.get("LIFF_APP_URL", "")
+LINE_CHANNEL_SECRET = os.environ.get("LINE_CHANNEL_SECRET", "")
+LINE_CHANNEL_ACCESS_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "")
 LOGIN_URL = "/app/login"
 
 PRIVATE_FILES_BUCKET = os.environ.get("PRIVATE_FILES_BUCKET")
@@ -107,7 +109,11 @@ CELERY_BEAT_SCHEDULE = {
     "retry-payment-proof-staging": {
         "task": "apps.rent.tasks.retry_payment_proof_staging",
         "schedule": 60.0,
-    }
+    },
+    "deliver-pending-notifications": {
+        "task": "apps.notifications.tasks.deliver_pending_notifications",
+        "schedule": 60.0,
+    },
 }
 
 SESSION_COOKIE_SECURE = os.environ.get("SESSION_COOKIE_SECURE", "1") == "1"

@@ -1,0 +1,115 @@
+# Rent and Notifications Task 4 Report
+
+## Outcome
+
+Implemented verified LINE webhooks and bounded, idempotent LINE notification
+delivery:
+
+- `POST /webhooks/line` verifies HMAC-SHA256 against the exact raw request bytes
+  before JSON parsing. It is CSRF-exempt and method-limited, rejects missing or
+  invalid signatures and malformed payload shapes with 400, and accepts valid
+  empty event arrays with 200.
+- The LINE push adapter posts to the Messaging API with the environment-only
+  bearer token, a five-second timeout, a maximum of five messages, and a retry
+  key on every request.
+- Each delivery gets a deterministic UUID retry key from its durable database
+  identity. The same key survives timeouts, periodic retries, and stale-claim
+  recovery.
+- 2xx and a documented accepted-retry 409 are successful. Transport failures,
+  timeouts, 408, 429, and 5xx are temporary; other 4xx responses are permanent.
+  Stored errors are categorical and never include response bodies, credentials,
+  raw webhook bodies, or signatures.
+- The delivery worker uses the existing outbox claim operation, performs no
+  network request while holding a database lock, and uses the claim timestamp
+  as a compare-and-swap token for race-safe state transitions.
+- Success, permanent failure, retry, and retry-limit transitions all clear
+  `claimed_at`. Unexpected worker failures deliberately leave the row processing
+  so the existing stale-claim recovery can reclaim it.
+- Current `payment.reported`, `payment.confirmed`, and `payment.returned` events
+  map to fixed safe Traditional Chinese text without copying payload fields or
+  proof details.
+- Celery beat now scans pending deliveries every minute while preserving the
+  existing payment-proof staging retry task.
+
+## TDD evidence
+
+Initial focused RED:
+
+```text
+uv run pytest tests/linebot tests/notifications/test_delivery.py -q
+
+ModuleNotFoundError: No module named 'apps.linebot'
+3 errors during collection
+```
+
+This was the expected missing-integration failure.
+
+Malformed event-entry RED:
+
+```text
+uv run pytest tests/linebot/test_webhook.py -q
+
+test_webhook_rejects_malformed_payload[{"events":[1]}]
+assert 200 == 400
+1 failed, 13 passed
+```
+
+After validating every event entry is an object:
+
+```text
+uv run pytest tests/linebot/test_webhook.py -q
+14 passed
+```
+
+Focused LINE and delivery GREEN before that additional edge case:
+
+```text
+uv run pytest tests/linebot tests/notifications/test_delivery.py -q
+43 passed
+```
+
+## Final verification
+
+```text
+uv run pytest -q
+262 passed, 2 skipped in 3.48s
+
+uv run ruff check .
+All checks passed!
+
+uv run python manage.py check --settings=config.settings.test
+System check identified no issues (0 silenced).
+
+uv run python manage.py makemigrations --check --dry-run \
+  --settings=config.settings.test
+No changes detected
+
+uv lock --check
+Resolved 75 packages in 1ms
+
+git diff --check
+(exit 0, no output)
+```
+
+The two skips are the existing PostgreSQL-only outbox concurrency tests under
+the repository's SQLite test settings.
+
+## Coverage and self-review
+
+- Signature tests prove verification occurs before the JSON parser is invoked
+  and cover exact escaped bytes, malformed JSON, non-object roots/events,
+  non-object event entries, and signed non-UTF-8 input.
+- Client tests assert the endpoint, authorization, JSON body, retry header,
+  exact timeout, five-message bound, safe transport classification, 408/429/5xx,
+  permanent 4xx, and accepted versus unaccepted 409 behavior.
+- Delivery tests cover success, exact 1/5/30/120 minute scheduled backoff,
+  terminal fifth failure, permanent failure, inactive recipients, safe fixed
+  messages, stable retry keys, idempotent terminal calls, stale-worker
+  compare-and-swap protection, crash recovery, and batch continuation.
+- No raw request body, signature, access token, proof key, payload, or remote
+  response body is logged or persisted as an error.
+- The implementation was checked against the current official LINE
+  documentation for exact-body HMAC verification and retry-key/409 semantics.
+
+No known functional blockers remain. Formal controller review is still required
+by the SDD workflow.
