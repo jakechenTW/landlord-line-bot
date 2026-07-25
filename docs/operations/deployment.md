@@ -49,6 +49,36 @@ For a managed PostgreSQL, Redis, or S3 service, remove or disable the
 corresponding local service and volume only after updating its DSN/endpoint and
 backup procedure.
 
+## CI and release automation
+
+Every pull request and every push to `main` runs the Python checks, frontend
+checks, and a non-publishing container build. Before enabling releases, confirm
+that the repository's Actions settings permit workflows to request
+`packages: write` and `contents: write` permissions for `GITHUB_TOKEN`; no
+custom registry secret is needed. Restrict production release authority by
+protecting tags with a `v*` tag rule and limiting who may create those tags.
+
+To initiate a stable production release, create and push a semantic-version
+tag:
+
+```bash
+git tag -a v1.2.3 -m "Release v1.2.3"
+git push origin v1.2.3
+```
+
+The release workflow accepts `vMAJOR.MINOR.PATCH` tags and prerelease tags in
+the form `vMAJOR.MINOR.PATCH-prerelease`. It publishes to
+`ghcr.io/jakechenTW/landlord-line-bot`. A stable `v1.2.3` release publishes
+the `1.2.3`, `1.2`, `1`, `sha-<full-git-sha>`, and `latest` tags. A prerelease
+such as `v1.2.3-rc.1` publishes only its exact version and
+`sha-<full-git-sha>` tags, does not advance the moving tags, and creates a
+prerelease GitHub Release.
+
+Copy the immutable image digest from the release workflow summary or the
+GitHub Release notes and set `APP_IMAGE` to
+`ghcr.io/jakechenTW/landlord-line-bot@sha256:...` when deploying. Failed tag
+validation or image publication does not create a GitHub Release.
+
 ## Deploy
 
 Build in CI, run the full test suite, push the image, and set `APP_IMAGE` to
