@@ -11,10 +11,11 @@ assignment.
 - Menu JSON uses `api.line.me`; PNG uploads use `api-data.line.me`. Every call
   has a five-second timeout and classifies transport/5xx failures as temporary
   while treating other 4xx failures as permanent.
-- Provisioning reuses existing aliases. Concurrent creators refetch the winner
-  and clean up the losing candidate. Every ensure also lists managed v1 menus
-  and durably reconciles orphan candidates; cleanup failures fail the attempt
-  and are rediscovered on a later retry.
+- Provisioning reuses existing aliases. A durable database slot owns each
+  role/version through an unguessable UUID menu name, and a short per-role
+  claim prevents concurrent workers from reconciling each other's in-flight
+  candidates. Stale claims are recoverable, unknown creates are bounded, and
+  failed cleanup remains recorded for the next retry.
 - `PUBLIC_BASE_URL`, with `LIFF_APP_URL` as fallback, must resolve to a safe
   HTTPS origin before a menu creation write. Missing LINE credentials fail
   before any HTTP request.
@@ -31,7 +32,8 @@ assignment.
   soft-removes the member, records an audit event, and schedules menu
   reconciliation.
 
-No schema, dependency, or lockfile changes were required.
+A schema migration adds the durable Rich Menu provisioning slots. No project
+dependency or lockfile changes were required.
 
 ## TDD evidence
 
@@ -95,13 +97,11 @@ asset-portability gaps. They were fixed in a separate RED/GREEN cycle:
   refetches the exact stable alias. An existing winner is accepted; an absent
   alias preserves the permanent 400. A 409 remains an ordinary permanent
   response.
-- Menu payloads use deterministic `rentbot-managed:<role>:v1` names. Each
-  ensure lists API-created menus before and after provisioning, protects the
-  current alias targets, and deletes every other current or legacy managed v1
-  menu. Delete failures propagate, so the Celery task retries; candidates left
-  by upload, alias, or cleanup failures are discoverable on subsequent runs.
-  Concurrent alias changes are refreshed before final cleanup, and neither
-  foreign menus nor active winners are deleted.
+- The first review fix used deterministic `rentbot-managed:<role>:v1` names
+  to find candidates. The second formal re-review found that a shared name
+  could neither prove ownership nor protect another worker's in-flight
+  candidate; the durable token-based design below supersedes that
+  reconciliation strategy.
 - Artwork now contains the exact Traditional-Chinese labels. Its generator
   loads a repository-bundled 8.6KB static subset of Noto Sans TC rather than a
   Linux system path. The modified font has a non-reserved family name, pinned
@@ -159,6 +159,93 @@ git diff --check
 (exit 0, no output)
 ```
 
-No schema, project dependency, or lockfile changes were required. The four
-skips remain the existing PostgreSQL-only concurrency tests under SQLite.
-Formal controller re-review remains required by the SDD workflow.
+No project dependency or lockfile changes were required. The four skips were
+the existing PostgreSQL-only concurrency tests under SQLite. Formal controller
+re-review remained required at that checkpoint.
+
+## Second formal re-review fixes
+
+The second controller review identified two P1 concurrency and ownership
+problems in the name-based reconciler:
+
+- a second worker could list and delete the first worker's candidate between
+  remote creation and alias creation;
+- a predictable menu name was not durable evidence that the application owned
+  the remote resource.
+
+The replacement design uses `RichMenuProvisioningSlot`, with one database row
+per role/version. Each row persists an immutable ownership UUID and the exact
+remote name `rentbot-owned:<role>:v<version>:<uuid>`, candidate ID, lifecycle
+state, bounded create-attempt count, error, and a renewable-style lease claim.
+Only an exact match to that persisted token name is eligible for recovery or
+deletion; old deterministic names and all other same-name resources are
+foreign.
+
+Claim acquisition locks the role/version row, commits before any LINE request,
+and uses a separate UUID plus expiry. Each remote mutation first renews a
+still-current claim beyond the five-second LINE timeout. A second worker with
+an active claim only polls the stable alias briefly and never lists, creates,
+uploads, or deletes. After expiry another worker can recover the slot, while
+conditional token-and-expiry updates prevent the stale worker from changing
+state or deleting the replacement worker's candidate.
+
+An ambiguous create response searches only for the exact persisted ownership
+name. Up to three create attempts are recorded before the request, preventing
+unbounded remote growth while still allowing late results to be recovered.
+Image presence is checked before upload. Cleanup failures persist
+`cleanup_pending`, release the claim, propagate the LINE error, and are retried
+by the next reconciliation. Stable role aliases and the approved
+Traditional-Chinese artwork are unchanged.
+
+Second-review RED evidence:
+
+```text
+ModuleNotFoundError: No module named 'apps.linebot.models'
+2 failed during collection
+
+FAILED test_slot_rejects_a_partial_claim_lease
+# The initial model allowed a token without a matching expiry.
+```
+
+Focused GREEN:
+
+```text
+uv run pytest tests/linebot tests/accounts/test_rich_menu_assignment.py -q
+89 passed, 2 skipped in 1.81s
+```
+
+Coverage now includes durable unguessable ownership, unique role/version
+slots, complete claim leases, active-claim exclusion, stale-claim recovery,
+stale-worker delete prevention, foreign-name preservation, stateful cleanup
+retry, exact-token recovery after an unknown create response, bounded creation,
+and preservation of database transaction depth across remote calls. Two
+PostgreSQL-only tests exercise true threaded role provisioning and concurrent
+end-user assignment; they are explicitly skipped by the local SQLite test
+settings.
+
+Second-review final verification:
+
+```text
+uv run pytest -q
+423 passed, 6 skipped in 6.26s
+
+uv run ruff check .
+All checks passed!
+
+DJANGO_SETTINGS_MODULE=config.settings.test uv run python manage.py check
+System check identified no issues (0 silenced).
+
+DJANGO_SETTINGS_MODULE=config.settings.test uv run python manage.py \
+  makemigrations --check --dry-run
+No changes detected
+
+uv lock --check
+Resolved 75 packages in 0.85ms
+
+git diff --check
+(exit 0, no output)
+```
+
+The six local skips comprise the four existing PostgreSQL-only tests and the
+two new true-concurrency regressions. The migration is included; project
+dependencies and the lockfile remain unchanged.

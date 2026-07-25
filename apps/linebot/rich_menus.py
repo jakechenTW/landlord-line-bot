@@ -1,6 +1,7 @@
 """LINE Rich Menu definitions, client operations, and idempotent provisioning."""
 
 import json
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
@@ -16,10 +17,20 @@ from apps.linebot.client import (
     TemporaryLineError,
     require_line_delivery_configuration,
 )
+from apps.linebot.models import RichMenuProvisioningSlot
+from apps.linebot.provisioning import (
+    acquire_provisioning_claim,
+    renew_provisioning_claim,
+    update_claimed_slot,
+)
 
 JSON_API_BASE = "https://api.line.me"
 DATA_API_BASE = "https://api-data.line.me"
 REQUEST_TIMEOUT_SECONDS = 5.0
+RICH_MENU_VERSION = 1
+MAX_CREATE_ATTEMPTS = 3
+CLAIM_WAIT_ATTEMPTS = 20
+CLAIM_WAIT_SECONDS = 0.05
 RICH_MENU_ALIASES = {
     "landlord": "rentbot-landlord-v1",
     "tenant": "rentbot-tenant-v1",
@@ -29,9 +40,6 @@ MANAGED_MENU_NAMES = {
     "landlord": "rentbot-managed:landlord:v1",
     "tenant": "rentbot-managed:tenant:v1",
     "combined": "rentbot-managed:combined:v1",
-}
-LEGACY_MANAGED_MENU_NAMES = {
-    role: f"租屋管家 {role} v1" for role in RICH_MENU_ALIASES
 }
 
 
@@ -76,7 +84,7 @@ class MenuSpec:
     def managed_name(self):
         return MANAGED_MENU_NAMES[self.role]
 
-    def payload(self):
+    def payload(self, *, managed_name=None):
         origin = _production_origin()
         count = len(self.labels_and_paths)
         base_width, remainder = divmod(2500, count)
@@ -98,7 +106,7 @@ class MenuSpec:
         return {
             "size": {"width": 2500, "height": 843},
             "selected": True,
-            "name": self.managed_name,
+            "name": self.managed_name if managed_name is None else managed_name,
             "chatBarText": "開啟租屋管家",
             "areas": areas,
         }
@@ -216,11 +224,7 @@ def list_rich_menus() -> list[RichMenuSummary]:
             raise PermanentLineError("invalid_line_response")
         rich_menu_id = menu.get("richMenuId")
         name = menu.get("name")
-        if (
-            not isinstance(rich_menu_id, str)
-            or not rich_menu_id
-            or not isinstance(name, str)
-        ):
+        if not isinstance(rich_menu_id, str) or not rich_menu_id or not isinstance(name, str):
             raise PermanentLineError("invalid_line_response")
         summaries.append(RichMenuSummary(rich_menu_id, name))
     return summaries
@@ -241,6 +245,18 @@ def upload_rich_menu_image(*, rich_menu_id: str, image_path: Path) -> None:
         path=f"/v2/bot/richmenu/{quote(rich_menu_id, safe='')}/content",
         headers={"Content-Type": "image/png"},
         content=image_path.read_bytes(),
+    )
+
+
+def rich_menu_image_exists(rich_menu_id: str) -> bool:
+    return (
+        _request(
+            "GET",
+            base_url=DATA_API_BASE,
+            path=f"/v2/bot/richmenu/{quote(rich_menu_id, safe='')}/content",
+            allow_not_found=True,
+        )
+        is not None
     )
 
 
@@ -265,8 +281,7 @@ def link_rich_menu(*, line_subject: str, rich_menu_id: str) -> None:
     _request(
         "POST",
         path=(
-            f"/v2/bot/user/{quote(line_subject, safe='')}"
-            f"/richmenu/{quote(rich_menu_id, safe='')}"
+            f"/v2/bot/user/{quote(line_subject, safe='')}/richmenu/{quote(rich_menu_id, safe='')}"
         ),
     )
 
@@ -279,88 +294,257 @@ def unlink_rich_menu(*, line_subject: str) -> None:
     )
 
 
-def _create_and_alias_menu(spec: MenuSpec, payload: dict) -> str:
-    candidate = create_rich_menu(payload)
-    try:
-        upload_rich_menu_image(
-            rich_menu_id=candidate,
-            image_path=rich_menu_asset_path(spec.role),
-        )
-    except Exception:
-        delete_rich_menu(candidate)
-        raise
+def _error_code(error):
+    return (str(error) or type(error).__name__)[:64]
 
+
+def _store_claim(claim, **changes):
+    if not update_claimed_slot(claim, **changes):
+        raise TemporaryLineError("provisioning_claim_lost")
+
+
+def _require_current_claim(claim):
+    if not renew_provisioning_claim(claim):
+        raise TemporaryLineError("provisioning_claim_lost")
+
+
+def _owned_menus(claim, menus):
+    return [menu for menu in menus if menu.name == claim.managed_name]
+
+
+def _record_failure(claim, *, state, error, rich_menu_id=None):
+    update_claimed_slot(
+        claim,
+        state=state,
+        rich_menu_id=rich_menu_id,
+        last_error=_error_code(error),
+        release=True,
+    )
+
+
+def _cleanup_owned_menus(
+    claim,
+    *,
+    winner,
+    final_state=RichMenuProvisioningSlot.State.READY,
+):
+    recorded_winner = claim.rich_menu_id if claim.rich_menu_id == winner else ""
+    try:
+        owned = _owned_menus(claim, list_rich_menus())
+        owned_ids = {menu.rich_menu_id for menu in owned}
+        recorded_winner = winner if winner in owned_ids else ""
+        for menu in owned:
+            if menu.rich_menu_id == winner:
+                continue
+            _require_current_claim(claim)
+            delete_rich_menu(menu.rich_menu_id)
+    except LineDeliveryError as error:
+        _record_failure(
+            claim,
+            state=RichMenuProvisioningSlot.State.CLEANUP_PENDING,
+            error=error,
+            rich_menu_id=recorded_winner,
+        )
+        raise
+    _store_claim(
+        claim,
+        state=final_state,
+        rich_menu_id=recorded_winner,
+        last_error="",
+        release=True,
+    )
+    return winner
+
+
+def _acquire_or_wait_for_winner(spec):
+    for attempt in range(CLAIM_WAIT_ATTEMPTS):
+        claim = acquire_provisioning_claim(
+            role=spec.role,
+            version=RICH_MENU_VERSION,
+        )
+        if claim is not None:
+            return claim, None
+        winner = get_rich_menu_alias(spec.alias)
+        if winner is not None:
+            return None, winner
+        if attempt + 1 < CLAIM_WAIT_ATTEMPTS:
+            time.sleep(CLAIM_WAIT_SECONDS)
+    raise TemporaryLineError("provisioning_in_progress")
+
+
+def _recover_owned_candidate(claim):
+    owned = _owned_menus(claim, list_rich_menus())
+    if not owned:
+        return None
+    owned_ids = {menu.rich_menu_id for menu in owned}
+    if claim.rich_menu_id in owned_ids:
+        return claim.rich_menu_id
+    return min(owned_ids)
+
+
+def _create_owned_candidate(spec, claim):
+    if claim.create_attempts >= MAX_CREATE_ATTEMPTS:
+        error = TemporaryLineError("create_attempt_limit")
+        _record_failure(
+            claim,
+            state=RichMenuProvisioningSlot.State.UNKNOWN,
+            error=error,
+        )
+        raise error
+
+    attempts = claim.create_attempts + 1
+    _store_claim(
+        claim,
+        state=RichMenuProvisioningSlot.State.CREATING,
+        create_attempts=attempts,
+        last_error="",
+    )
+    _require_current_claim(claim)
+    try:
+        candidate = create_rich_menu(spec.payload(managed_name=claim.managed_name))
+    except LineDeliveryError as error:
+        try:
+            candidate = _recover_owned_candidate(claim)
+        except LineDeliveryError:
+            _record_failure(
+                claim,
+                state=RichMenuProvisioningSlot.State.UNKNOWN,
+                error=error,
+            )
+            raise error
+        if candidate is None:
+            state = (
+                RichMenuProvisioningSlot.State.UNKNOWN
+                if isinstance(error, TemporaryLineError)
+                else RichMenuProvisioningSlot.State.PENDING
+            )
+            _record_failure(claim, state=state, error=error)
+            raise
+    _store_claim(
+        claim,
+        state=RichMenuProvisioningSlot.State.CREATED,
+        rich_menu_id=candidate,
+        create_attempts=attempts,
+        last_error="",
+    )
+    return candidate
+
+
+def _ensure_candidate_image(claim, candidate):
+    _require_current_claim(claim)
+    try:
+        has_image = rich_menu_image_exists(candidate)
+        if not has_image:
+            upload_rich_menu_image(
+                rich_menu_id=candidate,
+                image_path=rich_menu_asset_path(claim.role),
+            )
+    except LineDeliveryError as error:
+        _record_failure(
+            claim,
+            state=RichMenuProvisioningSlot.State.CREATED,
+            error=error,
+            rich_menu_id=candidate,
+        )
+        raise
+    _store_claim(
+        claim,
+        state=RichMenuProvisioningSlot.State.UPLOADED,
+        rich_menu_id=candidate,
+        last_error="",
+    )
+
+
+def _create_alias_or_recover(spec, claim, candidate):
+    _require_current_claim(claim)
     try:
         create_rich_menu_alias(alias=spec.alias, rich_menu_id=candidate)
+        return candidate
     except RichMenuAliasCreationError as alias_error:
         winner = get_rich_menu_alias(spec.alias)
-        if winner == candidate:
-            return candidate
-        delete_rich_menu(candidate)
         if winner is None:
+            try:
+                _cleanup_owned_menus(
+                    claim,
+                    winner=None,
+                    final_state=RichMenuProvisioningSlot.State.PENDING,
+                )
+            except LineDeliveryError:
+                raise
             raise alias_error
         return winner
     except TemporaryLineError as alias_error:
         try:
             winner = get_rich_menu_alias(spec.alias)
         except LineDeliveryError:
+            _record_failure(
+                claim,
+                state=RichMenuProvisioningSlot.State.UPLOADED,
+                error=alias_error,
+                rich_menu_id=candidate,
+            )
             raise alias_error
-        if winner == candidate:
-            return candidate
-        delete_rich_menu(candidate)
-        if winner is not None:
-            return winner
+        if winner is None:
+            _record_failure(
+                claim,
+                state=RichMenuProvisioningSlot.State.UPLOADED,
+                error=alias_error,
+                rich_menu_id=candidate,
+            )
+            raise alias_error
+        return winner
+    except PermanentLineError as alias_error:
+        _cleanup_owned_menus(
+            claim,
+            winner=None,
+            final_state=RichMenuProvisioningSlot.State.PENDING,
+        )
         raise alias_error
-    except Exception:
-        delete_rich_menu(candidate)
-        raise
+
+
+def _run_claimed_provisioning(spec, claim, observed_winner):
+    winner = get_rich_menu_alias(spec.alias)
+    if winner is None:
+        winner = observed_winner
+    if winner is not None:
+        return _cleanup_owned_menus(claim, winner=winner)
+
+    candidate = _recover_owned_candidate(claim)
+    if candidate is None:
+        candidate = _create_owned_candidate(spec, claim)
     else:
-        return candidate
+        _store_claim(
+            claim,
+            state=RichMenuProvisioningSlot.State.CREATED,
+            rich_menu_id=candidate,
+            last_error="",
+        )
+    _ensure_candidate_image(claim, candidate)
+    winner = _create_alias_or_recover(spec, claim, candidate)
+    return _cleanup_owned_menus(claim, winner=winner)
 
 
-def _current_aliases() -> dict[str, str | None]:
-    return {
-        role: get_rich_menu_alias(spec.alias)
-        for role, spec in MENU_SPECS.items()
-    }
-
-
-def _reconcile_managed_menus(
-    menus: list[RichMenuSummary],
-) -> dict[str, str | None]:
-    aliases = _current_aliases()
-    protected = {menu_id for menu_id in aliases.values() if menu_id is not None}
-    managed_names = {
-        *MANAGED_MENU_NAMES.values(),
-        *LEGACY_MANAGED_MENU_NAMES.values(),
-    }
-    for menu in menus:
-        if menu.name in managed_names and menu.rich_menu_id not in protected:
-            delete_rich_menu(menu.rich_menu_id)
-    return aliases
-
-
-def _require_all_aliases(aliases: dict[str, str | None]) -> RichMenuIds:
-    if any(menu_id is None for menu_id in aliases.values()):
-        raise TemporaryLineError("alias_changed_during_reconciliation")
-    return RichMenuIds(
-        landlord=aliases["landlord"],
-        tenant=aliases["tenant"],
-        combined=aliases["combined"],
-    )
+def _ensure_role_menu(spec):
+    observed_winner = get_rich_menu_alias(spec.alias)
+    claim, concurrent_winner = _acquire_or_wait_for_winner(spec)
+    if concurrent_winner is not None:
+        return concurrent_winner
+    try:
+        return _run_claimed_provisioning(spec, claim, observed_winner)
+    except LineDeliveryError as error:
+        update_claimed_slot(
+            claim,
+            last_error=_error_code(error),
+            release=True,
+        )
+        raise
 
 
 def ensure_rich_menus() -> RichMenuIds:
     require_line_delivery_configuration()
     _production_origin()
-    aliases = _reconcile_managed_menus(list_rich_menus())
-    payloads = {
-        role: spec.payload()
-        for role, spec in MENU_SPECS.items()
-        if aliases[role] is None
-    }
-    for role, spec in MENU_SPECS.items():
-        if aliases[role] is None:
-            aliases[role] = _create_and_alias_menu(spec, payloads[role])
-    aliases = _reconcile_managed_menus(list_rich_menus())
-    return _require_all_aliases(aliases)
+    return RichMenuIds(
+        landlord=_ensure_role_menu(MENU_SPECS["landlord"]),
+        tenant=_ensure_role_menu(MENU_SPECS["tenant"]),
+        combined=_ensure_role_menu(MENU_SPECS["combined"]),
+    )

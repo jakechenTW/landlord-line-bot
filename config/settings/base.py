@@ -27,6 +27,7 @@ INSTALLED_APPS = [
     "apps.leases.apps.LeasesConfig",
     "apps.notifications.apps.NotificationsConfig",
     "apps.rent.apps.RentConfig",
+    "apps.linebot.apps.LineBotConfig",
 ]
 
 MIDDLEWARE = [
@@ -94,9 +95,7 @@ PRIVATE_FILES_ACCESS_KEY_ID = os.environ.get("PRIVATE_FILES_ACCESS_KEY_ID")
 PRIVATE_FILES_SECRET_ACCESS_KEY = os.environ.get("PRIVATE_FILES_SECRET_ACCESS_KEY")
 
 try:
-    PAYMENT_PROOF_STAGING_KEYS = json.loads(
-        os.environ.get("PAYMENT_PROOF_STAGING_KEYS", "{}")
-    )
+    PAYMENT_PROOF_STAGING_KEYS = json.loads(os.environ.get("PAYMENT_PROOF_STAGING_KEYS", "{}"))
 except json.JSONDecodeError as error:
     raise RuntimeError("PAYMENT_PROOF_STAGING_KEYS must be a JSON object") from error
 if not isinstance(PAYMENT_PROOF_STAGING_KEYS, dict):

@@ -15,12 +15,14 @@ from apps.linebot.client import (
     PermanentLineError,
     TemporaryLineError,
 )
+from apps.linebot.models import RichMenuProvisioningSlot
 from apps.linebot.rich_menus import (
     MANAGED_MENU_NAMES,
     MENU_SPECS,
     RICH_MENU_ALIASES,
     RichMenuAliasCreationError,
     RichMenuSummary,
+    _ensure_role_menu,
     create_rich_menu,
     create_rich_menu_alias,
     ensure_rich_menus,
@@ -28,9 +30,12 @@ from apps.linebot.rich_menus import (
     link_rich_menu,
     list_rich_menus,
     rich_menu_asset_path,
+    rich_menu_image_exists,
     unlink_rich_menu,
     upload_rich_menu_image,
 )
+
+pytestmark = pytest.mark.django_db
 
 
 def test_menu_payloads_have_exact_labels_https_actions_and_bounds(settings):
@@ -53,9 +58,7 @@ def test_menu_payloads_have_exact_labels_https_actions_and_bounds(settings):
         "我要報修",
         "進度",
     ]
-    assert "角色總覽" in [
-        area["action"]["label"] for area in combined["areas"]
-    ]
+    assert "角色總覽" in [area["action"]["label"] for area in combined["areas"]]
     for payload in (landlord, tenant, combined):
         assert payload["size"] == {"width": 2500, "height": 843}
         assert payload["selected"] is True
@@ -70,8 +73,7 @@ def test_menu_payloads_have_exact_labels_https_actions_and_bounds(settings):
         assert all(area["bounds"]["y"] == 0 for area in ordered)
         assert all(area["bounds"]["height"] == 843 for area in ordered)
         assert all(
-            left["bounds"]["x"] + left["bounds"]["width"]
-            == right["bounds"]["x"]
+            left["bounds"]["x"] + left["bounds"]["width"] == right["bounds"]["x"]
             for left, right in zip(ordered, ordered[1:])
         )
 
@@ -117,9 +119,7 @@ def test_assets_use_exact_traditional_chinese_labels_and_bundled_font(settings):
 def test_assets_regenerate_byte_identically_in_a_temp_directory(tmp_path, role):
     generate_all(output_dir=tmp_path)
 
-    assert (tmp_path / f"{role}-v1.png").read_bytes() == (
-        rich_menu_asset_path(role).read_bytes()
-    )
+    assert (tmp_path / f"{role}-v1.png").read_bytes() == (rich_menu_asset_path(role).read_bytes())
 
 
 def test_aliases_are_stable_and_versioned():
@@ -157,9 +157,7 @@ def test_ensure_validates_public_origin_before_orphan_cleanup(settings, monkeypa
 
 
 @respx.mock
-def test_client_uses_json_and_data_hosts_with_five_second_timeout(
-    settings, monkeypatch, tmp_path
-):
+def test_client_uses_json_and_data_hosts_with_five_second_timeout(settings, monkeypatch, tmp_path):
     settings.LINE_CHANNEL_ACCESS_TOKEN = "token"
     settings.PUBLIC_BASE_URL = "https://rent.example.test"
     image = tmp_path / "menu.png"
@@ -189,6 +187,18 @@ def test_client_uses_json_and_data_hosts_with_five_second_timeout(
     assert upload_route.calls.last.request.headers["content-type"] == "image/png"
 
 
+@respx.mock
+def test_image_existence_uses_data_host_and_distinguishes_404(settings):
+    settings.LINE_CHANNEL_ACCESS_TOKEN = "token"
+    route = respx.get("https://api-data.line.me/v2/bot/richmenu/menu-created/content").mock(
+        side_effect=[httpx.Response(404), httpx.Response(200, content=b"png")]
+    )
+
+    assert not rich_menu_image_exists("menu-created")
+    assert rich_menu_image_exists("menu-created")
+    assert route.call_count == 2
+
+
 @pytest.mark.parametrize(
     ("status", "error_type"),
     [(400, PermanentLineError), (404, PermanentLineError), (500, TemporaryLineError)],
@@ -196,9 +206,7 @@ def test_client_uses_json_and_data_hosts_with_five_second_timeout(
 @respx.mock
 def test_client_classifies_http_errors(settings, status, error_type):
     settings.LINE_CHANNEL_ACCESS_TOKEN = "token"
-    respx.get(
-        "https://api.line.me/v2/bot/richmenu/alias/rentbot-landlord-v1"
-    ).respond(status)
+    respx.get("https://api.line.me/v2/bot/richmenu/alias/rentbot-landlord-v1").respond(status)
 
     if status == 404:
         assert get_rich_menu_alias("rentbot-landlord-v1") is None
@@ -210,9 +218,9 @@ def test_client_classifies_http_errors(settings, status, error_type):
 @respx.mock
 def test_client_classifies_transport_errors_as_temporary(settings):
     settings.LINE_CHANNEL_ACCESS_TOKEN = "token"
-    respx.get(
-        "https://api.line.me/v2/bot/richmenu/alias/rentbot-landlord-v1"
-    ).mock(side_effect=httpx.ConnectError("network detail"))
+    respx.get("https://api.line.me/v2/bot/richmenu/alias/rentbot-landlord-v1").mock(
+        side_effect=httpx.ConnectError("network detail")
+    )
 
     with pytest.raises(TemporaryLineError, match="transport_error"):
         get_rich_menu_alias("rentbot-landlord-v1")
@@ -274,9 +282,7 @@ def test_list_rich_menus_returns_ids_and_names(settings):
 def test_ensure_reuses_existing_aliases_without_writes(settings, monkeypatch):
     settings.LINE_CHANNEL_ACCESS_TOKEN = "token"
     settings.PUBLIC_BASE_URL = "https://rent.example.test"
-    existing = {
-        alias: f"menu-{role}" for role, alias in RICH_MENU_ALIASES.items()
-    }
+    existing = {alias: f"menu-{role}" for role, alias in RICH_MENU_ALIASES.items()}
     monkeypatch.setattr(
         "apps.linebot.rich_menus.get_rich_menu_alias",
         lambda alias: existing[alias],
@@ -303,21 +309,31 @@ def test_ensure_creates_uploads_and_aliases_each_menu(settings, monkeypatch):
     created = []
     uploaded = []
     aliased = []
+    remote = []
     aliases = {alias: None for alias in RICH_MENU_ALIASES.values()}
     monkeypatch.setattr(
         "apps.linebot.rich_menus.get_rich_menu_alias",
         lambda alias: aliases[alias],
     )
-    monkeypatch.setattr("apps.linebot.rich_menus.list_rich_menus", lambda: [])
+    monkeypatch.setattr(
+        "apps.linebot.rich_menus.list_rich_menus",
+        lambda: list(remote),
+    )
 
     def create(payload):
         created.append(payload)
-        return f"menu-{len(created)}"
+        menu_id = f"menu-{len(created)}"
+        remote.append(RichMenuSummary(menu_id, payload["name"]))
+        return menu_id
 
     monkeypatch.setattr("apps.linebot.rich_menus.create_rich_menu", create)
     monkeypatch.setattr(
         "apps.linebot.rich_menus.upload_rich_menu_image",
         lambda **kwargs: uploaded.append(kwargs),
+    )
+    monkeypatch.setattr(
+        "apps.linebot.rich_menus.rich_menu_image_exists",
+        lambda _menu_id: False,
     )
 
     def create_alias(**kwargs):
@@ -339,35 +355,53 @@ def test_ensure_creates_uploads_and_aliases_each_menu(settings, monkeypatch):
 def test_alias_400_refetches_winner_and_cleans_loser(settings, monkeypatch):
     settings.LINE_CHANNEL_ACCESS_TOKEN = "token"
     settings.PUBLIC_BASE_URL = "https://rent.example.test"
-    lookups = {alias: 0 for alias in RICH_MENU_ALIASES.values()}
+    aliases = {alias: None for alias in RICH_MENU_ALIASES.values()}
     winners = {
         RICH_MENU_ALIASES["landlord"]: "winner-landlord",
         RICH_MENU_ALIASES["tenant"]: "winner-tenant",
         RICH_MENU_ALIASES["combined"]: "winner-combined",
     }
     candidates = iter(["loser-landlord", "loser-tenant", "loser-combined"])
+    remote = []
     deleted = []
+
     def get_alias(alias):
-        lookups[alias] += 1
-        return None if lookups[alias] == 1 else winners[alias]
+        return aliases[alias]
 
     monkeypatch.setattr("apps.linebot.rich_menus.get_rich_menu_alias", get_alias)
+
+    def create(payload):
+        candidate = next(candidates)
+        remote.append(RichMenuSummary(candidate, payload["name"]))
+        return candidate
+
     monkeypatch.setattr(
         "apps.linebot.rich_menus.create_rich_menu",
-        lambda _payload: next(candidates),
+        create,
     )
     monkeypatch.setattr(
-        "apps.linebot.rich_menus.upload_rich_menu_image", lambda **_kwargs: None
+        "apps.linebot.rich_menus.rich_menu_image_exists",
+        lambda _menu_id: False,
     )
+    monkeypatch.setattr("apps.linebot.rich_menus.upload_rich_menu_image", lambda **_kwargs: None)
+
+    def create_alias(*, alias, rich_menu_id):
+        aliases[alias] = winners[alias]
+        raise RichMenuAliasCreationError(rich_menu_id)
+
+    def delete(menu_id):
+        deleted.append(menu_id)
+        remote[:] = [menu for menu in remote if menu.rich_menu_id != menu_id]
+
     monkeypatch.setattr(
         "apps.linebot.rich_menus.create_rich_menu_alias",
-        lambda **_kwargs: (_ for _ in ()).throw(RichMenuAliasCreationError()),
+        create_alias,
     )
-    monkeypatch.setattr("apps.linebot.rich_menus.list_rich_menus", lambda: [])
     monkeypatch.setattr(
-        "apps.linebot.rich_menus.delete_rich_menu",
-        lambda menu_id: deleted.append(menu_id),
+        "apps.linebot.rich_menus.list_rich_menus",
+        lambda: list(remote),
     )
+    monkeypatch.setattr("apps.linebot.rich_menus.delete_rich_menu", delete)
 
     result = ensure_rich_menus()
 
@@ -375,20 +409,28 @@ def test_alias_400_refetches_winner_and_cleans_loser(settings, monkeypatch):
     assert deleted == ["loser-landlord", "loser-tenant", "loser-combined"]
 
 
-def test_alias_400_without_winner_remains_permanent_and_cleans_candidate(
-    settings, monkeypatch
-):
+def test_alias_400_without_winner_remains_permanent_and_cleans_candidate(settings, monkeypatch):
     settings.LINE_CHANNEL_ACCESS_TOKEN = "token"
     settings.PUBLIC_BASE_URL = "https://rent.example.test"
+    remote = []
     deleted = []
     monkeypatch.setattr(
         "apps.linebot.rich_menus.get_rich_menu_alias",
         lambda _alias: None,
     )
-    monkeypatch.setattr("apps.linebot.rich_menus.list_rich_menus", lambda: [])
     monkeypatch.setattr(
-        "apps.linebot.rich_menus.create_rich_menu",
-        lambda _payload: "invalid-candidate",
+        "apps.linebot.rich_menus.list_rich_menus",
+        lambda: list(remote),
+    )
+
+    def create(payload):
+        remote.append(RichMenuSummary("invalid-candidate", payload["name"]))
+        return "invalid-candidate"
+
+    monkeypatch.setattr("apps.linebot.rich_menus.create_rich_menu", create)
+    monkeypatch.setattr(
+        "apps.linebot.rich_menus.rich_menu_image_exists",
+        lambda _menu_id: False,
     )
     monkeypatch.setattr(
         "apps.linebot.rich_menus.upload_rich_menu_image",
@@ -406,14 +448,15 @@ def test_alias_400_without_winner_remains_permanent_and_cleans_candidate(
     )
 
     with pytest.raises(RichMenuAliasCreationError):
-        ensure_rich_menus()
+        _ensure_role_menu(MENU_SPECS["landlord"])
 
     assert deleted == ["invalid-candidate"]
+    slot = RichMenuProvisioningSlot.objects.get(role="landlord", version=1)
+    assert slot.state == RichMenuProvisioningSlot.State.PENDING
+    assert slot.rich_menu_id == ""
 
 
-def test_alias_400_does_not_delete_candidate_when_it_is_the_refetched_winner(
-    settings, monkeypatch
-):
+def test_alias_400_does_not_delete_candidate_when_it_is_the_refetched_winner(settings, monkeypatch):
     settings.LINE_CHANNEL_ACCESS_TOKEN = "token"
     settings.PUBLIC_BASE_URL = "https://rent.example.test"
     aliases = {
@@ -421,15 +464,25 @@ def test_alias_400_does_not_delete_candidate_when_it_is_the_refetched_winner(
         RICH_MENU_ALIASES["tenant"]: "winner-tenant",
         RICH_MENU_ALIASES["combined"]: "winner-combined",
     }
+    remote = []
     deleted = []
-    monkeypatch.setattr("apps.linebot.rich_menus.list_rich_menus", lambda: [])
+    monkeypatch.setattr(
+        "apps.linebot.rich_menus.list_rich_menus",
+        lambda: list(remote),
+    )
     monkeypatch.setattr(
         "apps.linebot.rich_menus.get_rich_menu_alias",
         lambda alias: aliases[alias],
     )
+
+    def create(payload):
+        remote.append(RichMenuSummary("candidate-landlord", payload["name"]))
+        return "candidate-landlord"
+
+    monkeypatch.setattr("apps.linebot.rich_menus.create_rich_menu", create)
     monkeypatch.setattr(
-        "apps.linebot.rich_menus.create_rich_menu",
-        lambda _payload: "candidate-landlord",
+        "apps.linebot.rich_menus.rich_menu_image_exists",
+        lambda _menu_id: False,
     )
     monkeypatch.setattr(
         "apps.linebot.rich_menus.upload_rich_menu_image",
@@ -449,13 +502,11 @@ def test_alias_400_does_not_delete_candidate_when_it_is_the_refetched_winner(
         lambda menu_id: deleted.append(menu_id),
     )
 
-    assert ensure_rich_menus().landlord == "candidate-landlord"
+    assert _ensure_role_menu(MENU_SPECS["landlord"]) == "candidate-landlord"
     assert deleted == []
 
 
-def test_ensure_deletes_managed_orphans_but_not_winners_or_foreign_menus(
-    settings, monkeypatch
-):
+def test_ensure_never_deletes_unowned_legacy_or_same_name_menus(settings, monkeypatch):
     settings.LINE_CHANNEL_ACCESS_TOKEN = "token"
     settings.PUBLIC_BASE_URL = "https://rent.example.test"
     aliases = {
@@ -492,132 +543,14 @@ def test_ensure_deletes_managed_orphans_but_not_winners_or_foreign_menus(
         "winner-tenant",
         "winner-combined",
     )
-    assert deleted == ["orphan-landlord", "legacy-orphan"]
-
-
-def test_failed_candidate_cleanup_is_rediscovered_by_next_ensure(
-    settings, monkeypatch
-):
-    settings.LINE_CHANNEL_ACCESS_TOKEN = "token"
-    settings.PUBLIC_BASE_URL = "https://rent.example.test"
-    aliases = {
-        RICH_MENU_ALIASES["landlord"]: None,
-        RICH_MENU_ALIASES["tenant"]: "winner-tenant",
-        RICH_MENU_ALIASES["combined"]: "winner-combined",
-    }
-    remote_menus = []
-    attempts = iter(["orphan-landlord", "winner-landlord"])
-    cleanup_fails = True
-
-    monkeypatch.setattr(
-        "apps.linebot.rich_menus.get_rich_menu_alias",
-        lambda alias: aliases[alias],
-    )
-    monkeypatch.setattr(
-        "apps.linebot.rich_menus.list_rich_menus",
-        lambda: list(remote_menus),
-    )
-
-    def create(_payload):
-        menu_id = next(attempts)
-        remote_menus.append(
-            RichMenuSummary(menu_id, MANAGED_MENU_NAMES["landlord"])
-        )
-        return menu_id
-
-    def upload(**kwargs):
-        if kwargs["rich_menu_id"] == "orphan-landlord":
-            raise TemporaryLineError("upload_failed")
-
-    def delete(menu_id):
-        nonlocal cleanup_fails
-        if cleanup_fails:
-            raise TemporaryLineError("cleanup_failed")
-        remote_menus[:] = [
-            menu for menu in remote_menus if menu.rich_menu_id != menu_id
-        ]
-
-    def alias(*, alias, rich_menu_id):
-        aliases[alias] = rich_menu_id
-
-    monkeypatch.setattr("apps.linebot.rich_menus.create_rich_menu", create)
-    monkeypatch.setattr(
-        "apps.linebot.rich_menus.upload_rich_menu_image",
-        upload,
-    )
-    monkeypatch.setattr("apps.linebot.rich_menus.delete_rich_menu", delete)
-    monkeypatch.setattr(
-        "apps.linebot.rich_menus.create_rich_menu_alias",
-        alias,
-    )
-
-    with pytest.raises(TemporaryLineError, match="cleanup_failed"):
-        ensure_rich_menus()
-    assert [menu.rich_menu_id for menu in remote_menus] == ["orphan-landlord"]
-
-    cleanup_fails = False
-    assert ensure_rich_menus().landlord == "winner-landlord"
-    assert [menu.rich_menu_id for menu in remote_menus] == ["winner-landlord"]
-
-
-def test_concurrent_reconciliation_never_deletes_an_aliased_winner(
-    settings, monkeypatch
-):
-    settings.LINE_CHANNEL_ACCESS_TOKEN = "token"
-    settings.PUBLIC_BASE_URL = "https://rent.example.test"
-    aliases = {
-        RICH_MENU_ALIASES["landlord"]: "winner-landlord",
-        RICH_MENU_ALIASES["tenant"]: "winner-tenant",
-        RICH_MENU_ALIASES["combined"]: "winner-combined",
-    }
-    initial_menus = [
-        RichMenuSummary("winner-landlord", MANAGED_MENU_NAMES["landlord"]),
-        RichMenuSummary("winner-tenant", MANAGED_MENU_NAMES["tenant"]),
-        RichMenuSummary("winner-combined", MANAGED_MENU_NAMES["combined"]),
-    ]
-    final_menus = [
-        RichMenuSummary("stale-landlord", MANAGED_MENU_NAMES["landlord"]),
-        RichMenuSummary("winner-landlord", MANAGED_MENU_NAMES["landlord"]),
-        RichMenuSummary("winner-tenant", MANAGED_MENU_NAMES["tenant"]),
-        RichMenuSummary("winner-combined", MANAGED_MENU_NAMES["combined"]),
-    ]
-    deleted = []
-    calls = 0
-
-    def get_alias(alias):
-        nonlocal calls
-        calls += 1
-        if calls > 3 and alias == RICH_MENU_ALIASES["landlord"]:
-            return "stale-landlord"
-        return aliases[alias]
-
-    monkeypatch.setattr("apps.linebot.rich_menus.get_rich_menu_alias", get_alias)
-    menu_lists = iter([initial_menus, final_menus])
-    monkeypatch.setattr(
-        "apps.linebot.rich_menus.list_rich_menus",
-        lambda: next(menu_lists),
-    )
-    monkeypatch.setattr(
-        "apps.linebot.rich_menus.delete_rich_menu",
-        lambda menu_id: deleted.append(menu_id),
-    )
-
-    result = ensure_rich_menus()
-
-    assert result.landlord == "stale-landlord"
-    assert "stale-landlord" not in deleted
-    assert deleted == ["winner-landlord"]
+    assert deleted == []
 
 
 def test_link_and_unlink_accept_platform_noop_success(settings):
     settings.LINE_CHANNEL_ACCESS_TOKEN = "token"
     with respx.mock:
-        link = respx.post(
-            "https://api.line.me/v2/bot/user/U123/richmenu/menu-1"
-        ).respond(200)
-        unlink = respx.delete(
-            "https://api.line.me/v2/bot/user/U123/richmenu"
-        ).respond(200)
+        link = respx.post("https://api.line.me/v2/bot/user/U123/richmenu/menu-1").respond(200)
+        unlink = respx.delete("https://api.line.me/v2/bot/user/U123/richmenu").respond(200)
         link_rich_menu(line_subject="U123", rich_menu_id="menu-1")
         unlink_rich_menu(line_subject="U123")
     assert link.called and unlink.called

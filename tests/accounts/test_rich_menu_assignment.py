@@ -1,7 +1,10 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
+from threading import Event, Lock
 from uuid import uuid4
 
 import pytest
+from django.db import close_old_connections, connection
 
 from apps.accounts.services.rich_menu_assignment import (
     assign_rich_menu,
@@ -9,7 +12,14 @@ from apps.accounts.services.rich_menu_assignment import (
 )
 from apps.accounts.tasks import sync_rich_menu_for_user
 from apps.leases.models import Lease, LeaseMember, Property
-from apps.linebot.rich_menus import RichMenuIds
+from apps.linebot.provisioning import acquire_provisioning_claim
+from apps.linebot.rich_menus import (
+    MENU_SPECS,
+    RICH_MENU_ALIASES,
+    RichMenuIds,
+    RichMenuSummary,
+    _ensure_role_menu,
+)
 
 
 @pytest.fixture
@@ -18,8 +28,10 @@ def assignment_user(django_user_model):
 
 
 def _membership(*, user, role, suffix):
-    owner = user if role == LeaseMember.Role.LANDLORD else type(user).objects.create_user(
-        line_subject=f"assignment-owner-{suffix}"
+    owner = (
+        user
+        if role == LeaseMember.Role.LANDLORD
+        else type(user).objects.create_user(line_subject=f"assignment-owner-{suffix}")
     )
     property_ = Property.objects.create(
         owner=owner,
@@ -49,9 +61,7 @@ def _membership(*, user, role, suffix):
         ),
     ],
 )
-def test_assignment_selects_menu_from_active_roles(
-    assignment_user, roles, expected, monkeypatch
-):
+def test_assignment_selects_menu_from_active_roles(assignment_user, roles, expected, monkeypatch):
     for index, role in enumerate(roles):
         _membership(user=assignment_user, role=role, suffix=index)
     linked = []
@@ -74,9 +84,7 @@ def test_assignment_selects_menu_from_active_roles(
 
 
 @pytest.mark.django_db
-def test_no_active_role_unlinks_stale_menu_without_provisioning(
-    assignment_user, monkeypatch
-):
+def test_no_active_role_unlinks_stale_menu_without_provisioning(assignment_user, monkeypatch):
     removed = _membership(
         user=assignment_user,
         role=LeaseMember.Role.TENANT,
@@ -149,3 +157,112 @@ def test_broker_enqueue_failure_does_not_escape_commit_callback(
 
     with django_capture_on_commit_callbacks(execute=True):
         schedule_rich_menu_assignment(user=assignment_user)
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.skipif(
+    connection.vendor != "postgresql",
+    reason="concurrent role assignment requires PostgreSQL row locks",
+)
+def test_concurrent_assignments_converge_and_both_link_the_winner(
+    assignment_user,
+    settings,
+    monkeypatch,
+):
+    _membership(
+        user=assignment_user,
+        role=LeaseMember.Role.LANDLORD,
+        suffix="concurrent",
+    )
+    settings.PUBLIC_BASE_URL = "https://rent.example.test"
+    aliases = {RICH_MENU_ALIASES["landlord"]: None}
+    remote = []
+    linked = []
+    state_lock = Lock()
+    first_create_started = Event()
+    second_claim_attempted = Event()
+    allow_first_create = Event()
+
+    def get_alias(alias):
+        with state_lock:
+            return aliases[alias]
+
+    def list_menus():
+        with state_lock:
+            return list(remote)
+
+    def create(payload):
+        first_create_started.set()
+        assert allow_first_create.wait(timeout=5)
+        with state_lock:
+            remote.append(RichMenuSummary("winner-landlord", payload["name"]))
+        return "winner-landlord"
+
+    def create_alias(*, alias, rich_menu_id):
+        with state_lock:
+            aliases[alias] = rich_menu_id
+
+    def acquire(**kwargs):
+        if first_create_started.is_set():
+            second_claim_attempted.set()
+        return acquire_provisioning_claim(**kwargs)
+
+    monkeypatch.setattr(
+        "apps.linebot.rich_menus.acquire_provisioning_claim",
+        acquire,
+    )
+    monkeypatch.setattr("apps.linebot.rich_menus.get_rich_menu_alias", get_alias)
+    monkeypatch.setattr("apps.linebot.rich_menus.list_rich_menus", list_menus)
+    monkeypatch.setattr("apps.linebot.rich_menus.create_rich_menu", create)
+    monkeypatch.setattr(
+        "apps.linebot.rich_menus.rich_menu_image_exists",
+        lambda _menu_id: False,
+    )
+    monkeypatch.setattr(
+        "apps.linebot.rich_menus.upload_rich_menu_image",
+        lambda **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        "apps.linebot.rich_menus.create_rich_menu_alias",
+        create_alias,
+    )
+    monkeypatch.setattr(
+        "apps.accounts.services.rich_menu_assignment.ensure_rich_menus",
+        lambda: RichMenuIds(
+            _ensure_role_menu(MENU_SPECS["landlord"]),
+            "unused-tenant",
+            "unused-combined",
+        ),
+    )
+    monkeypatch.setattr(
+        "apps.accounts.services.rich_menu_assignment.link_rich_menu",
+        lambda **kwargs: linked.append(kwargs),
+    )
+
+    def assign():
+        close_old_connections()
+        try:
+            user = type(assignment_user).objects.get(pk=assignment_user.pk)
+            return assign_rich_menu(user=user)
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(assign)
+        assert first_create_started.wait(timeout=5)
+        second = executor.submit(assign)
+        assert second_claim_attempted.wait(timeout=5)
+        allow_first_create.set()
+        results = [first.result(timeout=10), second.result(timeout=10)]
+
+    assert results == ["winner-landlord", "winner-landlord"]
+    assert linked == [
+        {
+            "line_subject": assignment_user.line_subject,
+            "rich_menu_id": "winner-landlord",
+        },
+        {
+            "line_subject": assignment_user.line_subject,
+            "rich_menu_id": "winner-landlord",
+        },
+    ]
