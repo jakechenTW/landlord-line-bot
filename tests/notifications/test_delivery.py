@@ -4,7 +4,15 @@ from uuid import UUID
 import pytest
 from django.utils import timezone
 
-from apps.linebot.client import PermanentLineError, TemporaryLineError
+import httpx
+from django.core.checks import Error, Tags, run_checks
+
+from apps.linebot.client import (
+    LineConfigurationError,
+    PermanentLineError,
+    TemporaryLineError,
+    push_message,
+)
 from apps.notifications.models import NotificationDelivery
 from apps.notifications.services.outbox import CLAIM_LEASE_DURATION, enqueue_notification
 from apps.notifications.tasks import (
@@ -76,6 +84,7 @@ def test_success_marks_sent_and_clears_claim(delivery, monkeypatch):
     assert delivery.sent_at is not None
     assert delivery.claimed_at is None
     assert delivery.last_error == ""
+    assert delivery.first_attempted_at is not None
     assert calls[0]["line_subject"] == delivery.recipient.line_subject
     UUID(calls[0]["retry_key"])
 
@@ -105,6 +114,13 @@ def test_temporary_failures_use_exact_backoff_and_clear_claim(
     assert delivery.available_at == now + delay
     assert delivery.claimed_at is None
     assert delivery.last_error == "temporary_line_error"
+    assert delivery.first_attempted_at == now
+
+
+def test_five_total_send_attempts_have_exactly_four_retry_delays():
+    assert RETRY_DELAYS == tuple(
+        timedelta(minutes=minutes) for minutes in (1, 5, 30, 120)
+    )
 
 
 @pytest.mark.django_db
@@ -181,6 +197,212 @@ def test_retry_key_is_stable_after_ambiguous_timeout_and_reclaim(delivery, monke
 
     assert keys[0] == keys[1]
     UUID(keys[0])
+
+
+@pytest.mark.django_db
+def test_first_attempt_timestamp_persists_across_retry_and_reclaim(delivery, monkeypatch):
+    first_attempted_at = timezone.now()
+    monkeypatch.setattr(
+        "apps.notifications.tasks.timezone.now", lambda: first_attempted_at
+    )
+    monkeypatch.setattr(
+        "apps.notifications.tasks.push_message",
+        lambda **_kwargs: (_ for _ in ()).throw(TemporaryLineError("timeout")),
+    )
+
+    deliver_notification(delivery.id)
+    delivery.refresh_from_db()
+    assert delivery.first_attempted_at == first_attempted_at
+
+    delivery.status = NotificationDelivery.Status.PROCESSING
+    delivery.claimed_at = first_attempted_at + timedelta(hours=1)
+    delivery.save(update_fields=["status", "claimed_at"])
+    monkeypatch.setattr(
+        "apps.notifications.tasks.timezone.now",
+        lambda: first_attempted_at + timedelta(hours=1),
+    )
+    monkeypatch.setattr("apps.notifications.tasks.push_message", lambda **_kwargs: None)
+
+    deliver_notification(delivery.id)
+    delivery.refresh_from_db()
+    assert delivery.first_attempted_at == first_attempted_at
+
+
+@pytest.mark.django_db
+def test_retry_at_24_hour_boundary_is_quarantined_without_send(
+    delivery, monkeypatch
+):
+    first_attempted_at = timezone.now() - timedelta(hours=24)
+    delivery.first_attempted_at = first_attempted_at
+    delivery.attempts = 1
+    delivery.save(update_fields=["first_attempted_at", "attempts"])
+    monkeypatch.setattr(
+        "apps.notifications.tasks.timezone.now",
+        lambda: first_attempted_at + timedelta(hours=24),
+    )
+    monkeypatch.setattr(
+        "apps.notifications.tasks.push_message",
+        lambda **_kwargs: pytest.fail("expired LINE retry key must not be sent"),
+    )
+
+    assert deliver_notification(delivery.id) == "retry_window_expired"
+
+    delivery.refresh_from_db()
+    assert delivery.status == NotificationDelivery.Status.FAILED
+    assert delivery.last_error == "retry_window_expired"
+    assert delivery.claimed_at is None
+    assert delivery.attempts == 1
+
+
+@pytest.mark.django_db
+def test_old_never_attempted_delivery_starts_fresh_retry_window(delivery, monkeypatch):
+    old = timezone.now() - timedelta(days=30)
+    NotificationDelivery.objects.filter(pk=delivery.pk).update(available_at=old)
+    now = timezone.now()
+    monkeypatch.setattr("apps.notifications.tasks.timezone.now", lambda: now)
+    calls = []
+    monkeypatch.setattr(
+        "apps.notifications.tasks.push_message", lambda **kwargs: calls.append(kwargs)
+    )
+
+    assert deliver_notification(delivery.id) == "sent"
+
+    delivery.refresh_from_db()
+    assert delivery.first_attempted_at == now
+    assert len(calls) == 1
+
+
+@pytest.mark.django_db
+def test_first_send_does_not_call_line_when_claim_is_lost_during_start_cas(
+    delivery, monkeypatch
+):
+    newer_claim = delivery.claimed_at + timedelta(seconds=1)
+    real_update = NotificationDelivery.objects.filter(pk=delivery.pk).update
+
+    def lose_claim(*args, **kwargs):
+        real_update(claimed_at=newer_claim)
+        return 0
+
+    monkeypatch.setattr(
+        "apps.notifications.tasks._persist_first_attempt",
+        lose_claim,
+    )
+    monkeypatch.setattr(
+        "apps.notifications.tasks.push_message",
+        lambda **_kwargs: pytest.fail("LINE must not be called after claim loss"),
+    )
+
+    assert deliver_notification(delivery.id) == "claim_lost"
+
+
+@pytest.mark.django_db
+def test_missing_line_configuration_leaves_claim_for_stale_reclaim(
+    delivery, monkeypatch
+):
+    monkeypatch.setattr(
+        "apps.notifications.tasks.push_message",
+        lambda **_kwargs: (_ for _ in ()).throw(
+            LineConfigurationError("missing_access_token")
+        ),
+    )
+
+    with pytest.raises(LineConfigurationError):
+        deliver_notification(delivery.id)
+
+    delivery.refresh_from_db()
+    assert delivery.status == NotificationDelivery.Status.PROCESSING
+    assert delivery.attempts == 0
+    assert delivery.claimed_at is not None
+
+
+@pytest.mark.django_db
+def test_batch_counts_configuration_error_and_continues(recipient, monkeypatch):
+    now = timezone.now()
+    first = enqueue_notification(
+        unique_key="configuration-error-first",
+        recipient=recipient,
+        event_type="payment.reported",
+        payload={},
+        available_at=now - timedelta(minutes=2),
+    )
+    second = enqueue_notification(
+        unique_key="configuration-error-second",
+        recipient=recipient,
+        event_type="payment.confirmed",
+        payload={},
+        available_at=now - timedelta(minutes=1),
+    )
+    calls = 0
+
+    def push(**_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise LineConfigurationError("missing_access_token")
+
+    monkeypatch.setattr("apps.notifications.tasks.push_message", push)
+
+    assert deliver_pending_notifications(limit=10) == {
+        "claimed": 2,
+        "processed": 1,
+        "errors": 1,
+    }
+    first.refresh_from_db()
+    second.refresh_from_db()
+    assert first.status == NotificationDelivery.Status.PROCESSING
+    assert first.attempts == 0
+    assert second.status == NotificationDelivery.Status.SENT
+
+
+@pytest.mark.parametrize("status_code", [400, 408, 429, 499])
+def test_all_line_4xx_responses_are_permanent(settings, monkeypatch, status_code):
+    settings.LINE_CHANNEL_ACCESS_TOKEN = "configured"
+    monkeypatch.setattr(
+        "apps.linebot.client.httpx.post",
+        lambda *args, **kwargs: httpx.Response(status_code),
+    )
+
+    with pytest.raises(PermanentLineError):
+        push_message(
+            line_subject="U-recipient",
+            messages=[{"type": "text", "text": "test"}],
+            retry_key="4ef4f0de-c333-4c64-bb7a-1179158c1c5e",
+        )
+
+
+def test_missing_access_token_is_configuration_error(settings):
+    settings.LINE_CHANNEL_ACCESS_TOKEN = ""
+
+    with pytest.raises(LineConfigurationError):
+        push_message(
+            line_subject="U-recipient",
+            messages=[{"type": "text", "text": "test"}],
+            retry_key="4ef4f0de-c333-4c64-bb7a-1179158c1c5e",
+        )
+
+
+def test_line_configuration_check_only_runs_for_deploy(settings):
+    settings.LINE_CHANNEL_SECRET = ""
+    settings.LINE_CHANNEL_ACCESS_TOKEN = ""
+
+    normal_ids = {
+        error.id
+        for error in run_checks(tags=[Tags.security])
+        if error.id.startswith("linebot.")
+    }
+    deploy_errors = [
+        error
+        for error in run_checks(
+            tags=[Tags.security],
+            include_deployment_checks=True,
+        )
+        if error.id.startswith("linebot.")
+    ]
+
+    assert normal_ids == set()
+    assert len(deploy_errors) == 2
+    assert all(isinstance(error, Error) for error in deploy_errors)
+    assert {error.id for error in deploy_errors} == {"linebot.E001", "linebot.E002"}
 
 
 @pytest.mark.django_db

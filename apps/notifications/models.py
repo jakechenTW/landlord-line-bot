@@ -25,6 +25,7 @@ class NotificationDelivery(models.Model):
         default=Status.PENDING,
     )
     attempts = models.PositiveSmallIntegerField(default=0)
+    first_attempted_at = models.DateTimeField(null=True, blank=True)
     last_error = models.TextField(blank=True)
     sent_at = models.DateTimeField(null=True, blank=True)
 

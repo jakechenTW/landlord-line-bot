@@ -11,9 +11,11 @@ from apps.notifications.models import NotificationDelivery
 from apps.notifications.services.outbox import claim_pending
 
 MAX_DELIVERY_ATTEMPTS = 5
+# The fifth failed send is terminal, so only the first four failures schedule delays.
 RETRY_DELAYS = tuple(
-    timedelta(minutes=minutes) for minutes in (1, 5, 30, 120, 360)
+    timedelta(minutes=minutes) for minutes in (1, 5, 30, 120)
 )
+LINE_RETRY_WINDOW = timedelta(hours=24)
 PAYMENT_MESSAGE_TEXT = {
     "payment.reported": "房客已回報本期租金付款，請登入查看並確認。",
     "payment.confirmed": "房東已確認收到本期租金。",
@@ -54,6 +56,16 @@ def _fail_without_send(delivery, *, error_code):
     return error_code if transitioned else "claim_lost"
 
 
+def _persist_first_attempt(delivery, *, now):
+    updated = NotificationDelivery.objects.filter(
+        pk=delivery.pk,
+        status=NotificationDelivery.Status.PROCESSING,
+        claimed_at=delivery.claimed_at,
+        first_attempted_at__isnull=True,
+    ).update(first_attempted_at=now)
+    return updated == 1
+
+
 def deliver_notification(delivery_id):
     try:
         delivery = NotificationDelivery.objects.select_related("recipient").get(
@@ -76,6 +88,19 @@ def deliver_notification(delivery_id):
 
     try:
         messages = build_delivery_messages(delivery)
+        now = timezone.now()
+        if delivery.first_attempted_at is None:
+            if not _persist_first_attempt(delivery, now=now):
+                return "claim_lost"
+            delivery.first_attempted_at = now
+        elif now >= delivery.first_attempted_at + LINE_RETRY_WINDOW:
+            transitioned = _transition(
+                delivery,
+                status=NotificationDelivery.Status.FAILED,
+                last_error="retry_window_expired",
+                claimed_at=None,
+            )
+            return "retry_window_expired" if transitioned else "claim_lost"
         push_message(
             line_subject=delivery.recipient.line_subject,
             messages=messages,

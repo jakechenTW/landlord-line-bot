@@ -43,7 +43,7 @@ def test_push_message_sends_required_headers_body_and_timeout(settings, monkeypa
     assert seen_timeout == [5.0]
 
 
-@pytest.mark.parametrize("status", [408, 429, 500, 503])
+@pytest.mark.parametrize("status", [500, 503])
 @respx.mock
 def test_push_message_classifies_temporary_http_failures(settings, status):
     settings.LINE_CHANNEL_ACCESS_TOKEN = "access-token"
@@ -72,9 +72,11 @@ def test_push_message_classifies_transport_failure_as_temporary(settings):
         )
 
 
-@pytest.mark.parametrize("status", [400, 401, 403, 404, 422])
+@pytest.mark.parametrize("status", [300, 307, 399, 400, 401, 403, 404, 408, 422, 429])
 @respx.mock
-def test_push_message_classifies_other_4xx_as_permanent(settings, status):
+def test_push_message_classifies_every_non_5xx_http_failure_as_permanent(
+    settings, status
+):
     settings.LINE_CHANNEL_ACCESS_TOKEN = "access-token"
     respx.post("https://api.line.me/v2/bot/message/push").respond(
         status, content=b"sensitive response"

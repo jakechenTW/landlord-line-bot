@@ -113,3 +113,72 @@ the repository's SQLite test settings.
 
 No known functional blockers remain. Formal controller review is still required
 by the SDD workflow.
+
+## Formal review fixes
+
+The follow-up review findings were implemented with additional RED/GREEN
+cycles:
+
+- Missing Messaging API configuration now raises `LineConfigurationError`.
+  The worker does not classify it as permanent or temporary, so it leaves the
+  delivery processing with the current claim and does not consume an attempt;
+  the batch records an error and continues. Deployment-only Django checks
+  report missing channel secret and access token, while normal checks remain
+  unaffected.
+- `first_attempted_at` is persisted with a claim-token compare-and-swap before
+  the first HTTP send. Losing the claim aborts the network call. The timestamp
+  survives retries and stale reclaim. At or after 24 hours the delivery is
+  quarantined as `retry_window_expired` without another HTTP call or attempt
+  increment; an old row with no prior attempt starts a fresh window.
+- Every 4xx response, including 408 and 429, is permanent. Only timeout,
+  transport, and 5xx failures are retryable. A documented 409 carrying
+  `x-line-accepted-request-id` remains successful.
+- Webhook signatures are strictly base64-decoded with validation and compared
+  as digest bytes. Malformed base64, non-ASCII values, and invalid argument
+  types return false and the webhook returns 400 before parsing.
+- Five total sends allow only four scheduled delays: 1, 5, 30, and 120
+  minutes. The original plan also listed an unreachable 360-minute delay while
+  making the fifth failure terminal; the implementation follows the explicit
+  maximum-five-sends requirement and documents that ambiguity here.
+
+Review-fix RED evidence included:
+
+```text
+ImportError: cannot import name 'LineConfigurationError'
+1 collection error
+
+test_line_configuration_check_only_runs_for_deploy
+assert 0 == 2
+
+3 failed, 14 passed
+# 300/307/399 were still incorrectly classified as temporary.
+```
+
+Review-fix final verification:
+
+```text
+uv run pytest tests/linebot tests/notifications -q
+84 passed, 2 skipped in 0.66s
+
+uv run pytest -q
+285 passed, 2 skipped in 3.95s
+
+uv run ruff check apps/linebot apps/notifications tests/linebot tests/notifications
+All checks passed!
+
+DJANGO_SETTINGS_MODULE=config.settings.test uv run python manage.py check
+System check identified no issues (0 silenced).
+
+DJANGO_SETTINGS_MODULE=config.settings.test uv run python manage.py \
+  makemigrations --check --dry-run
+No changes detected
+
+uv lock --check
+Resolved 75 packages in 0.76ms
+
+git diff --check
+(exit 0, no output)
+```
+
+The two skips remain the existing PostgreSQL-only outbox concurrency tests
+under SQLite test settings. No new dependency or lockfile change was needed.

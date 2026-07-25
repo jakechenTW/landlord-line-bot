@@ -29,7 +29,19 @@ def test_signature_uses_exact_raw_bytes():
     )
 
 
-@pytest.mark.parametrize("signature", [None, "", "invalid"])
+@pytest.mark.parametrize(
+    "signature",
+    [
+        None,
+        "",
+        "invalid",
+        "!!!!",
+        "YWJjZA===",
+        "簽章",
+        b"bytes-are-not-an-http-header-value",
+        123,
+    ],
+)
 def test_webhook_rejects_missing_or_invalid_signature_before_parsing(
     client, settings, monkeypatch, signature
 ):
@@ -49,6 +61,21 @@ def test_webhook_rejects_missing_or_invalid_signature_before_parsing(
 
     assert response.status_code == 400
     assert parser is None
+
+
+@pytest.mark.parametrize(
+    ("raw_body", "signature", "secret"),
+    [
+        ("not-bytes", "YWJjZA==", "secret"),
+        (b"body", "YWJjZA==", b"not-text"),
+    ],
+)
+def test_signature_verifier_rejects_invalid_argument_types(raw_body, signature, secret):
+    assert not verify_webhook_signature(
+        raw_body=raw_body,
+        signature=signature,
+        secret=secret,
+    )
 
 
 def test_webhook_checks_signature_before_parsing(client, settings, monkeypatch):

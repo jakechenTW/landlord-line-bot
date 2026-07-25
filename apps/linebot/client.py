@@ -14,6 +14,10 @@ class LineDeliveryError(Exception):
     """Base class for errors safe for the delivery worker to classify."""
 
 
+class LineConfigurationError(LineDeliveryError):
+    """Deployment configuration is missing; consuming a delivery is unsafe."""
+
+
 class TemporaryLineError(LineDeliveryError):
     """The request can safely be retried with the same retry key."""
 
@@ -41,7 +45,7 @@ def push_message(*, line_subject: str, messages: list[dict], retry_key: str) -> 
 
     access_token = settings.LINE_CHANNEL_ACCESS_TOKEN
     if not access_token:
-        raise PermanentLineError("missing_access_token")
+        raise LineConfigurationError("missing_access_token")
 
     try:
         response = httpx.post(
@@ -66,8 +70,8 @@ def push_message(*, line_subject: str, messages: list[dict], retry_key: str) -> 
         and response.headers.get("x-line-accepted-request-id")
     ):
         return
-    if response.status_code in {408, 429} or response.status_code >= 500:
-        raise TemporaryLineError("temporary_http_status")
     if 400 <= response.status_code < 500:
         raise PermanentLineError("permanent_http_status")
-    raise TemporaryLineError("unexpected_http_status")
+    if response.status_code >= 500:
+        raise TemporaryLineError("temporary_http_status")
+    raise PermanentLineError("unexpected_http_status")
