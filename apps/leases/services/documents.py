@@ -6,7 +6,8 @@ from django.db import transaction
 
 from apps.audit.services import record_event
 from apps.documents.storage import delete_private_file, store_private_file
-from apps.leases.authorization import require_lease_role
+from apps.leases.authorization import require_lease_document_member, require_lease_role
+from apps.leases.contracts.registry import is_registered_template_version
 from apps.leases.models import (
     Lease,
     LeaseDocument,
@@ -58,22 +59,20 @@ def add_lease_document(
     _validate_choice(value=kind, choices=LeaseDocument.Kind, field_name="kind")
     _validate_choice(value=source, choices=LeaseDocument.Source, field_name="source")
     if source == LeaseDocument.Source.GENERATED:
-        if not isinstance(template_version, str) or not template_version.strip():
+        if not is_registered_template_version(template_version):
             raise ValidationError(
-                {"template_version": "Generated documents require a template version."}
+                {"template_version": "Generated documents require a registered template version."}
             )
-        template_version = template_version.strip()
-    elif template_version:
+    elif type(template_version) is not str or template_version != "":
         raise ValidationError(
-            {"template_version": "Uploaded documents cannot have a template version."}
+            {"template_version": "Uploaded documents require an empty template version."}
         )
     content, content_type = _validated_file_bytes(file=file)
 
     locked_lease = Lease.objects.select_for_update().get(pk=lease.pk)
-    require_lease_role(
+    require_lease_document_member(
         user=actor,
         lease=locked_lease,
-        roles={LeaseMember.Role.LANDLORD, LeaseMember.Role.TENANT},
     )
     latest_document = (
         LeaseDocument.objects.filter(lease=locked_lease).order_by("-version").first()

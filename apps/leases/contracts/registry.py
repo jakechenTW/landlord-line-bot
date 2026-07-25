@@ -21,3 +21,7 @@ TEMPLATES = {
         django_template_name=tw_residential_2024_07.DJANGO_TEMPLATE_NAME,
     )
 }
+
+
+def is_registered_template_version(value: object) -> bool:
+    return isinstance(value, str) and value in TEMPLATES

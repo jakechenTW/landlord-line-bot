@@ -1,9 +1,11 @@
 import hashlib
+from unittest.mock import patch
 
 import pytest
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.template.loader import render_to_string
+from django.utils import timezone
 
 from apps.documents.storage import StoredObject
 from apps.leases.contracts.registry import DEFAULT_TEMPLATE_VERSION, TEMPLATES
@@ -168,6 +170,22 @@ def test_generated_document_requires_template_version(landlord, lease, stored_pd
     assert set(error.value.message_dict) == {"template_version"}
 
 
+def test_generated_document_rejects_unregistered_template_version(
+    landlord, lease, stored_pdf
+):
+    with pytest.raises(ValidationError) as error:
+        add_lease_document(
+            lease=lease,
+            actor=landlord,
+            file=stored_pdf,
+            kind=LeaseDocument.Kind.UNSIGNED,
+            source=LeaseDocument.Source.GENERATED,
+            template_version="tw-residential-unknown",
+        )
+
+    assert set(error.value.message_dict) == {"template_version"}
+
+
 def test_uploaded_document_cannot_claim_a_generated_template_version(
     landlord, lease, stored_pdf
 ):
@@ -179,6 +197,23 @@ def test_uploaded_document_cannot_claim_a_generated_template_version(
             kind=LeaseDocument.Kind.UNSIGNED,
             source=LeaseDocument.Source.UPLOAD,
             template_version=DEFAULT_TEMPLATE_VERSION,
+        )
+
+    assert set(error.value.message_dict) == {"template_version"}
+
+
+@pytest.mark.parametrize("template_version", [0, False, None])
+def test_uploaded_document_requires_exact_empty_string_template_version(
+    landlord, lease, stored_pdf, template_version
+):
+    with pytest.raises(ValidationError) as error:
+        add_lease_document(
+            lease=lease,
+            actor=landlord,
+            file=stored_pdf,
+            kind=LeaseDocument.Kind.UNSIGNED,
+            source=LeaseDocument.Source.UPLOAD,
+            template_version=template_version,
         )
 
     assert set(error.value.message_dict) == {"template_version"}
@@ -235,9 +270,39 @@ def test_active_tenant_can_generate_contract(
 def test_non_member_is_rejected_by_document_service(
     landlord, another_user, lease, mock_private_storage
 ):
-    with pytest.raises(PermissionDenied):
+    with (
+        patch(
+            "apps.leases.services.contract_generation.HTML.write_pdf",
+            return_value=b"%PDF-must-not-render",
+        ) as write_pdf,
+        pytest.raises(PermissionDenied),
+    ):
         generate_contract(lease=lease, actor=another_user, values=VALID_VALUES)
 
+    write_pdf.assert_not_called()
+    assert mock_private_storage == []
+
+
+def test_removed_member_is_rejected_before_pdf_rendering(
+    landlord, tenant, lease, mock_private_storage
+):
+    LeaseMember.objects.create(
+        lease=lease,
+        user=tenant,
+        role=LeaseMember.Role.TENANT,
+        removed_at=timezone.now(),
+    )
+
+    with (
+        patch(
+            "apps.leases.services.contract_generation.HTML.write_pdf",
+            return_value=b"%PDF-must-not-render",
+        ) as write_pdf,
+        pytest.raises(PermissionDenied),
+    ):
+        generate_contract(lease=lease, actor=tenant, values=VALID_VALUES)
+
+    write_pdf.assert_not_called()
     assert mock_private_storage == []
 
 

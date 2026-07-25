@@ -8,3 +8,11 @@ def require_lease_role(*, user, lease, roles):
         return LeaseMember.objects.active().get(lease=lease, user=user, role__in=roles)
     except LeaseMember.DoesNotExist as error:
         raise PermissionDenied("You do not have the required lease role.") from error
+
+
+def require_lease_document_member(*, user, lease):
+    return require_lease_role(
+        user=user,
+        lease=lease,
+        roles={LeaseMember.Role.LANDLORD, LeaseMember.Role.TENANT},
+    )

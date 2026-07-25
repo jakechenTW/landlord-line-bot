@@ -6,6 +6,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.template.loader import render_to_string
 from weasyprint import HTML
 
+from apps.leases.authorization import require_lease_document_member
 from apps.leases.contracts.registry import DEFAULT_TEMPLATE_VERSION, TEMPLATES
 from apps.leases.models import LeaseDocument
 from apps.leases.services.documents import add_lease_document
@@ -26,6 +27,7 @@ def _validated_values(*, values: Mapping[str, str], required_fields: tuple[str, 
 
 
 def generate_contract(*, lease, actor, values: Mapping[str, str]) -> LeaseDocument:
+    require_lease_document_member(user=actor, lease=lease)
     template = TEMPLATES[DEFAULT_TEMPLATE_VERSION]
     cleaned_values = _validated_values(
         values=values,
