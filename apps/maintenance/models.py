@@ -93,6 +93,8 @@ class MaintenanceStatusEvent(models.Model):
     objects = MaintenanceStatusEventQuerySet.as_manager()
 
     class Meta:
+        base_manager_name = "objects"
+        default_manager_name = "objects"
         ordering = ("created_at", "id")
         constraints = [
             models.CheckConstraint(

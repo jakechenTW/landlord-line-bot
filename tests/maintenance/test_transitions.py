@@ -5,6 +5,7 @@ from threading import Barrier
 import pytest
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import IntegrityError, close_old_connections, connection, transaction
+from django.db.models.deletion import ProtectedError
 from django.utils import timezone
 
 from apps.audit.models import AuditEvent
@@ -420,6 +421,50 @@ def test_status_history_is_immutable(lease, users):
 
     stored = MaintenanceStatusEvent.objects.get(pk=event.pk)
     assert stored.to_status == MaintenanceRequest.Status.ACCEPTED
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("operation", ["update", "delete", "bulk_update"])
+def test_base_manager_cannot_bypass_status_history_immutability(
+    lease, users, operation
+):
+    request = make_request(lease, users["tenant"])
+    transition_request(
+        request=request,
+        actor=users["landlord"],
+        target_status=MaintenanceRequest.Status.ACCEPTED,
+    )
+    event = request.status_events.get()
+
+    with pytest.raises(ValidationError):
+        if operation == "update":
+            MaintenanceStatusEvent._base_manager.filter(pk=event.pk).update(
+                to_status=MaintenanceRequest.Status.CLOSED
+            )
+        elif operation == "delete":
+            MaintenanceStatusEvent._base_manager.filter(pk=event.pk).delete()
+        else:
+            event.to_status = MaintenanceRequest.Status.CLOSED
+            MaintenanceStatusEvent._base_manager.bulk_update([event], ["to_status"])
+
+    stored = MaintenanceStatusEvent.objects.get(pk=event.pk)
+    assert stored.to_status == MaintenanceRequest.Status.ACCEPTED
+
+
+@pytest.mark.django_db
+def test_status_history_still_protects_request_from_related_deletion(lease, users):
+    request = make_request(lease, users["tenant"])
+    transition_request(
+        request=request,
+        actor=users["landlord"],
+        target_status=MaintenanceRequest.Status.ACCEPTED,
+    )
+
+    with pytest.raises(ProtectedError):
+        MaintenanceRequest.objects.filter(pk=request.pk).delete()
+
+    assert MaintenanceRequest.objects.filter(pk=request.pk).exists()
+    assert MaintenanceStatusEvent.objects.filter(request=request).count() == 1
 
 
 @pytest.mark.django_db
