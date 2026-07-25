@@ -225,13 +225,11 @@ def test_document_metadata_cannot_be_changed_on_existing_instance(lease_document
         lease_document.save()
 
 
-def test_existing_document_can_only_save_effective_flag(lease_document):
+def test_direct_effective_flag_save_is_rejected(lease_document):
     lease_document.is_effective = True
 
-    lease_document.save(update_fields={"is_effective"})
-
-    lease_document.refresh_from_db()
-    assert lease_document.is_effective
+    with pytest.raises(ValidationError):
+        lease_document.save(update_fields={"is_effective"})
 
 
 @pytest.mark.parametrize(
@@ -268,6 +266,23 @@ def test_document_instance_delete_is_rejected(lease_document):
 def test_document_queryset_delete_is_rejected(lease_document):
     with pytest.raises(ValidationError):
         LeaseDocument.objects.filter(pk=lease_document.pk).delete()
+
+
+def test_document_base_manager_update_is_rejected(lease_document):
+    with pytest.raises(ValidationError):
+        LeaseDocument._base_manager.filter(pk=lease_document.pk).update(is_effective=True)
+
+
+def test_document_base_manager_bulk_update_is_rejected(lease_document):
+    lease_document.is_effective = True
+
+    with pytest.raises(ValidationError):
+        LeaseDocument._base_manager.bulk_update([lease_document], ["is_effective"])
+
+
+def test_document_base_manager_delete_is_rejected(lease_document):
+    with pytest.raises(ValidationError):
+        LeaseDocument._base_manager.filter(pk=lease_document.pk).delete()
 
 
 def test_lease_delete_is_protected_by_document(lease, another_user):

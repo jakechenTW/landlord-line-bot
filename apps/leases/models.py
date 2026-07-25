@@ -1,8 +1,22 @@
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models
+
+
+_effective_document_transition = ContextVar("effective_document_transition", default=False)
+
+
+@contextmanager
+def _permit_effective_document_transition():
+    token = _effective_document_transition.set(True)
+    try:
+        yield
+    finally:
+        _effective_document_transition.reset(token)
 
 
 class Property(models.Model):
@@ -160,6 +174,8 @@ class LeaseDocument(models.Model):
     )
 
     class Meta:
+        base_manager_name = "objects"
+        default_manager_name = "objects"
         constraints = [
             models.UniqueConstraint(
                 fields=("lease", "version"),
@@ -175,7 +191,7 @@ class LeaseDocument(models.Model):
     def save(self, *args, **kwargs):
         if not self._state.adding:
             update_fields = set(kwargs.get("update_fields") or ())
-            if update_fields != {"is_effective"}:
+            if update_fields != {"is_effective"} or not _effective_document_transition.get():
                 raise ValidationError("Lease document versions are immutable.")
             stored = type(self)._base_manager.only(*self.IMMUTABLE_FIELDS).get(pk=self.pk)
             if any(getattr(self, field) != getattr(stored, field) for field in self.IMMUTABLE_FIELDS):

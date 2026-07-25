@@ -7,7 +7,12 @@ from django.db import transaction
 from apps.audit.services import record_event
 from apps.documents.storage import delete_private_file, store_private_file
 from apps.leases.authorization import require_lease_role
-from apps.leases.models import Lease, LeaseDocument, LeaseMember
+from apps.leases.models import (
+    Lease,
+    LeaseDocument,
+    LeaseMember,
+    _permit_effective_document_transition,
+)
 
 
 ALLOWED_CONTENT_TYPES = {"application/pdf", "image/jpeg", "image/png"}
@@ -103,13 +108,14 @@ def mark_effective_document(*, document, actor) -> LeaseDocument:
         raise LeaseDocument.DoesNotExist
 
     previous = next((item for item in documents if item.is_effective), None)
-    for item in documents:
-        if item.is_effective and item.pk != locked_document.pk:
-            item.is_effective = False
-            item.save(update_fields={"is_effective"})
-    if not locked_document.is_effective:
-        locked_document.is_effective = True
-        locked_document.save(update_fields={"is_effective"})
+    with _permit_effective_document_transition():
+        for item in documents:
+            if item.is_effective and item.pk != locked_document.pk:
+                item.is_effective = False
+                item.save(update_fields={"is_effective"})
+        if not locked_document.is_effective:
+            locked_document.is_effective = True
+            locked_document.save(update_fields={"is_effective"})
 
     record_event(
         actor=actor,
