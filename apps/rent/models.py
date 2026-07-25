@@ -6,6 +6,7 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
+from django.utils import timezone
 
 _payment_report_transition = ContextVar("payment_report_transition", default=None)
 
@@ -258,10 +259,23 @@ class PaymentProofStaging(models.Model):
         related_name="proof_staging",
     )
     storage_key = models.CharField(max_length=500, unique=True)
-    content = models.BinaryField()
+    key_version = models.CharField(max_length=64)
+    nonce = models.BinaryField()
+    ciphertext = models.BinaryField()
     content_type = models.CharField(max_length=100)
     size = models.PositiveIntegerField()
     sha256 = models.CharField(max_length=64)
     attempts = models.PositiveSmallIntegerField(default=0)
     last_error = models.TextField(blank=True)
+    next_attempt_at = models.DateTimeField(default=timezone.now)
+    expires_at = models.DateTimeField()
     created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("next_attempt_at", "created_at", "id")
+        indexes = [
+            models.Index(
+                fields=("next_attempt_at", "expires_at"),
+                name="payment_proof_retry_idx",
+            )
+        ]

@@ -1,5 +1,5 @@
 import hashlib
-from datetime import date
+from datetime import date, timedelta
 from io import BytesIO
 from uuid import uuid4
 
@@ -18,9 +18,13 @@ from apps.rent.models import (
     RentPeriod,
     _permit_payment_report_transition,
 )
+from apps.rent.services.proof_crypto import decrypt_staged_proof, encrypt_staged_proof
 
 ALLOWED_PROOF_CONTENT_TYPES = {"image/jpeg", "image/png"}
 MAX_PROOF_SIZE = 8 * 1024 * 1024
+MAX_PROOF_FINALIZE_ATTEMPTS = 5
+PROOF_STAGING_TTL = timedelta(days=1)
+MAX_PROOF_RETRY_DELAY = timedelta(hours=1)
 
 
 def _locked_period(period):
@@ -174,8 +178,22 @@ def report_payment(*, period, actor, note, proof_file=None):
             event_type="payment.reported",
         )
         if proof is not None:
+            staging_id = uuid4()
+            key_version, nonce, ciphertext = encrypt_staged_proof(
+                plaintext=proof.pop("content"),
+                staging_id=staging_id,
+                report_id=report.id,
+                storage_key=proof["storage_key"],
+            )
+            now = timezone.now()
             staging = PaymentProofStaging.objects.create(
+                id=staging_id,
                 report=report,
+                key_version=key_version,
+                nonce=nonce,
+                ciphertext=ciphertext,
+                next_attempt_at=now,
+                expires_at=now + PROOF_STAGING_TTL,
                 **proof,
             )
             transaction.on_commit(
@@ -189,20 +207,35 @@ def report_payment(*, period, actor, note, proof_file=None):
     return report
 
 
-def _mark_staging_failure(*, staging_id, error):
+def _retry_delay(attempts):
+    return min(timedelta(minutes=2 ** (attempts - 1)), MAX_PROOF_RETRY_DELAY)
+
+
+def _record_staging_failure(*, staging_id, outcome, now):
     with transaction.atomic():
         staging = PaymentProofStaging.objects.select_for_update().filter(
             pk=staging_id
         ).first()
         if staging is None:
-            return
+            return "missing"
         staging.attempts += 1
-        staging.last_error = str(error)[:2000]
-        staging.save(update_fields=["attempts", "last_error"])
+        if (
+            staging.attempts >= MAX_PROOF_FINALIZE_ATTEMPTS
+            or staging.expires_at <= now
+        ):
+            staging.delete()
+            return "discarded"
+        staging.last_error = outcome
+        staging.next_attempt_at = now + _retry_delay(staging.attempts)
+        staging.save(
+            update_fields=["attempts", "last_error", "next_attempt_at"]
+        )
+        return "retry_scheduled"
 
 
 def finalize_payment_proof(*, staging_id):
     stored = None
+    now = timezone.now()
     try:
         with transaction.atomic():
             staging = (
@@ -212,7 +245,15 @@ def finalize_payment_proof(*, staging_id):
                 .first()
             )
             if staging is None:
-                return False
+                return "missing"
+            if (
+                staging.expires_at <= now
+                or staging.attempts >= MAX_PROOF_FINALIZE_ATTEMPTS
+            ):
+                staging.delete()
+                return "discarded"
+            if staging.next_attempt_at > now:
+                return "not_due"
             report = staging.report
             if report.proof_storage_key:
                 if (
@@ -222,20 +263,46 @@ def finalize_payment_proof(*, staging_id):
                     and report.proof_sha256 == staging.sha256
                 ):
                     staging.delete()
-                    return True
+                    return "finalized"
                 raise ValidationError("Existing payment proof metadata is inconsistent.")
+
+            try:
+                plaintext = decrypt_staged_proof(staging=staging)
+            except Exception:
+                staging.attempts += 1
+                if (
+                    staging.attempts >= MAX_PROOF_FINALIZE_ATTEMPTS
+                    or staging.expires_at <= now
+                ):
+                    staging.delete()
+                    return "discarded"
+                staging.last_error = "decrypt_failed"
+                staging.next_attempt_at = now + _retry_delay(staging.attempts)
+                staging.save(
+                    update_fields=["attempts", "last_error", "next_attempt_at"]
+                )
+                return "retry_scheduled"
 
             try:
                 stored = store_private_file(
                     key=staging.storage_key,
-                    content=BytesIO(bytes(staging.content)),
+                    content=BytesIO(plaintext),
                     content_type=staging.content_type,
                 )
-            except Exception as error:
+            except Exception:
                 staging.attempts += 1
-                staging.last_error = str(error)[:2000]
-                staging.save(update_fields=["attempts", "last_error"])
-                return False
+                if (
+                    staging.attempts >= MAX_PROOF_FINALIZE_ATTEMPTS
+                    or staging.expires_at <= now
+                ):
+                    staging.delete()
+                    return "discarded"
+                staging.last_error = "upload_failed"
+                staging.next_attempt_at = now + _retry_delay(staging.attempts)
+                staging.save(
+                    update_fields=["attempts", "last_error", "next_attempt_at"]
+                )
+                return "retry_scheduled"
 
             if (
                 stored.key != staging.storage_key
@@ -252,15 +319,18 @@ def finalize_payment_proof(*, staging_id):
             with _permit_payment_report_transition(PaymentReport.PROOF_OPERATION):
                 report.save(update_fields=PaymentReport.PROOF_FIELDS)
             staging.delete()
-        return True
-    except Exception as error:
+        return "finalized"
+    except Exception:
         if stored is not None:
             try:
                 delete_private_file(key=stored.key)
             except Exception:
                 pass
-        _mark_staging_failure(staging_id=staging_id, error=error)
-        return False
+        return _record_staging_failure(
+            staging_id=staging_id,
+            outcome="finalize_failed",
+            now=now,
+        )
 
 
 @transaction.atomic

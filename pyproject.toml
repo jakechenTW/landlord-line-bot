@@ -10,6 +10,9 @@ dependencies = [
   "httpx>=0.28,<0.29",
   "psycopg[binary]>=3.2,<4",
   "weasyprint>=66,<67",
+  "celery>=5.5,<6",
+  "cryptography>=45,<50",
+  "redis>=5,<7",
 ]
 
 [dependency-groups]

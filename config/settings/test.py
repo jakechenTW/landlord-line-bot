@@ -1,3 +1,4 @@
+import base64
 import os
 
 os.environ["DJANGO_SECRET_KEY"] = "test-only-django-secret-key"
@@ -7,3 +8,9 @@ from .base import *  # noqa: F403
 ALLOWED_HOSTS = [*ALLOWED_HOSTS, "testserver"]  # noqa: F405
 DATABASES = {"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}}
 PASSWORD_HASHERS = ["django.contrib.auth.hashers.MD5PasswordHasher"]
+PAYMENT_PROOF_STAGING_ACTIVE_KEY_VERSION = "test-v1"
+PAYMENT_PROOF_STAGING_KEYS = {
+    "test-v1": base64.b64encode(b"test-payment-proof-key-32-bytes!").decode()
+}
+CELERY_TASK_ALWAYS_EAGER = True
+CELERY_TASK_EAGER_PROPAGATES = True

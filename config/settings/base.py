@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 
@@ -87,6 +88,27 @@ PRIVATE_FILES_ENDPOINT_URL = os.environ.get("PRIVATE_FILES_ENDPOINT_URL")
 PRIVATE_FILES_REGION = os.environ.get("PRIVATE_FILES_REGION")
 PRIVATE_FILES_ACCESS_KEY_ID = os.environ.get("PRIVATE_FILES_ACCESS_KEY_ID")
 PRIVATE_FILES_SECRET_ACCESS_KEY = os.environ.get("PRIVATE_FILES_SECRET_ACCESS_KEY")
+
+try:
+    PAYMENT_PROOF_STAGING_KEYS = json.loads(
+        os.environ.get("PAYMENT_PROOF_STAGING_KEYS", "{}")
+    )
+except json.JSONDecodeError as error:
+    raise RuntimeError("PAYMENT_PROOF_STAGING_KEYS must be a JSON object") from error
+if not isinstance(PAYMENT_PROOF_STAGING_KEYS, dict):
+    raise RuntimeError("PAYMENT_PROOF_STAGING_KEYS must be a JSON object")
+PAYMENT_PROOF_STAGING_ACTIVE_KEY_VERSION = os.environ.get(
+    "PAYMENT_PROOF_STAGING_ACTIVE_KEY_VERSION", ""
+)
+
+CELERY_BROKER_URL = os.environ.get("CELERY_BROKER_URL", "redis://localhost:6379/0")
+CELERY_RESULT_BACKEND = os.environ.get("CELERY_RESULT_BACKEND", "redis://localhost:6379/1")
+CELERY_BEAT_SCHEDULE = {
+    "retry-payment-proof-staging": {
+        "task": "apps.rent.tasks.retry_payment_proof_staging",
+        "schedule": 60.0,
+    }
+}
 
 SESSION_COOKIE_SECURE = os.environ.get("SESSION_COOKIE_SECURE", "1") == "1"
 CSRF_COOKIE_SECURE = os.environ.get("CSRF_COOKIE_SECURE", "1") == "1"

@@ -1,5 +1,5 @@
 import hashlib
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from uuid import UUID
 
 import pytest
@@ -24,6 +24,7 @@ from apps.rent.services.payments import (
     report_payment,
     review_payment,
 )
+from apps.rent.services.proof_crypto import decrypt_staged_proof
 
 
 @pytest.fixture
@@ -439,7 +440,7 @@ def test_upload_failure_retains_retryable_staging_without_metadata(
     assert report.proof_size is None
     assert staging.attempts == 1
     assert staging.last_error
-    assert staging.content == b"proof"
+    assert decrypt_staged_proof(staging=staging) == b"proof"
 
 
 @pytest.mark.django_db
@@ -455,6 +456,9 @@ def test_finalize_payment_proof_is_retryable_and_idempotent(
             period=period, actor=users["tenant"], note="附證明", proof_file=_proof()
         )
     staging_id = PaymentProofStaging.objects.get(report=report).id
+    PaymentProofStaging.objects.filter(pk=staging_id).update(
+        next_attempt_at=timezone.now() - timedelta(seconds=1)
+    )
     calls = []
 
     def successful_store(*, key, content, content_type):
@@ -471,8 +475,8 @@ def test_finalize_payment_proof_is_retryable_and_idempotent(
         "apps.rent.services.payments.store_private_file", successful_store
     )
 
-    assert finalize_payment_proof(staging_id=staging_id) is True
-    assert finalize_payment_proof(staging_id=staging_id) is False
+    assert finalize_payment_proof(staging_id=staging_id) == "finalized"
+    assert finalize_payment_proof(staging_id=staging_id) == "missing"
 
     report.refresh_from_db()
     assert calls == [report.proof_storage_key]
@@ -511,14 +515,14 @@ def test_post_upload_finalize_failure_deletes_object_and_retains_staging(
 
     monkeypatch.setattr(PaymentReport, "save", fail_proof_save)
 
-    assert finalize_payment_proof(staging_id=staging.id) is False
+    assert finalize_payment_proof(staging_id=staging.id) == "retry_scheduled"
 
     report.refresh_from_db()
     staging.refresh_from_db()
     assert deleted == [staging.storage_key]
     assert report.proof_storage_key == ""
     assert staging.attempts == 1
-    assert "database finalize failed" in staging.last_error
+    assert staging.last_error == "finalize_failed"
 
 
 @pytest.mark.django_db
