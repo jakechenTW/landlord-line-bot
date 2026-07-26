@@ -953,9 +953,12 @@ Copy the immutable image digest from the release workflow summary and set
 
 If semantic-release created a stable tag but image or GitHub Release
 publication failed, open Actions, select **Release recovery**, choose **Run
-workflow**, and enter the exact existing `vMAJOR.MINOR.PATCH` tag. Recovery
-accepts only a tag whose commit is on `main`, reruns validation, republishes
-the same image tags, and creates the missing GitHub Release. Do not create,
+workflow**, select `main` as the workflow branch, and enter the exact existing
+`vMAJOR.MINOR.PATCH` tag. Recovery accepts only a tag whose commit is on `main`
+and creates the missing GitHub Release after image publication succeeds. For
+the newest stable tag, recovery republishes the same complete image tag set. A
+superseded recovery repairs only its immutable exact-version and full-SHA tags;
+it does not update the major/minor, major, or `latest` aliases. Do not create,
 move, or replace a release tag manually.
 ```
 

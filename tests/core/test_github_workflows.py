@@ -169,6 +169,9 @@ def test_recovery_is_manual_stable_tag_only_and_read_only_by_default():
     assert "gh api --include --silent" in validate_commands
     assert "HTTP/[0-9.]+ 404" in validate_commands
     assert "Unable to verify whether a GitHub Release already exists" in validate_commands
+    assert workflow["jobs"]["validate"]["steps"][0]["name"] == "Require workflow branch main"
+    assert '"$GITHUB_REF" != "refs/heads/main"' in validate_commands
+    assert "Recovery workflow must be run from main" in validate_commands
 
 
 def test_recovery_validates_tagged_source_before_publishing():
@@ -189,6 +192,26 @@ def test_recovery_validates_tagged_source_before_publishing():
     assert image_checkout["with"]["ref"] == "${{ needs.validate.outputs.commit }}"
     assert jobs["github-release"]["needs"] == ["validate", "image"]
     assert jobs["github-release"]["permissions"] == {"contents": "write"}
+
+
+def test_superseded_recovery_preserves_moving_image_aliases():
+    workflow = load_workflow("release.yml")
+    jobs = workflow["jobs"]
+    validate_commands = job_commands(jobs["validate"])
+    image_commands = job_commands(jobs["image"])
+
+    assert jobs["validate"]["outputs"]["immutable_only"] == (
+        "${{ steps.tag.outputs.immutable_only }}"
+    )
+    assert "git tag --merged origin/main --sort=-version:refname" in validate_commands
+    assert '"$newest_stable_tag" != "$TAG"' in validate_commands
+    assert "immutable_only=true" in validate_commands
+    assert "immutable_only=false" in validate_commands
+    assert jobs["image"]["env"]["IMMUTABLE_ONLY"] == (
+        "${{ needs.validate.outputs.immutable_only }}"
+    )
+    assert '"$IMMUTABLE_ONLY" == "true"' in image_commands
+    assert "--immutable-only" in image_commands
 
 
 def test_recovery_calls_shared_publisher_and_creates_release_last():

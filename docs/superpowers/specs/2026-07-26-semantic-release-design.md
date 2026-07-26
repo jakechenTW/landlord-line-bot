@@ -117,9 +117,11 @@ Generated GitHub Release notes describe the commits in the release; the
 deployment operator obtains the immutable image digest from the workflow
 summary.
 
-The script is idempotent for the same version and commit. Repeating it replaces
-the same mutable tag references with the same source build rather than
-inventing a new version.
+The script is idempotent for the same version and commit. Normal publication
+and recovery of the newest stable tag replace the same mutable tag references
+with the same source build rather than inventing a new version. Its explicit
+immutable-only recovery mode publishes only the exact-version and full-SHA
+tags.
 
 ## Recovery path
 
@@ -129,20 +131,26 @@ without its GHCR image or GitHub Release.
 
 The standalone release workflow remains as an explicit recovery entry point,
 but it no longer handles normal releases. An authorized operator manually
-dispatches it with an existing exact `vMAJOR.MINOR.PATCH` tag. The workflow:
+dispatches the workflow from `main` with an existing exact
+`vMAJOR.MINOR.PATCH` tag. The workflow:
 
-1. Validates that the input is an exact stable semantic-version tag.
+1. Validates that the selected workflow ref is `refs/heads/main` and the input
+   is an exact stable semantic-version tag.
 2. Resolves and checks out the tagged commit.
-3. Runs the same quality checks.
-4. Calls the same container publication script with the tag version and tagged
-   commit.
-5. Creates the missing GitHub Release with generated notes only after image
+3. While holding the shared publication lock, determines whether a newer
+   stable tag exists on `main`.
+4. Runs the same quality checks.
+5. Calls the same container publication script with the tag version and tagged
+   commit. A superseded recovery publishes only the immutable exact-version
+   and full-SHA tags; recovery of the newest stable tag retains all stable
+   aliases.
+6. Creates the missing GitHub Release with generated notes only after image
    publication succeeds.
 
-Recovery rejects an absent tag, a prerelease tag, or a tag that does not point
-to a commit on `main`. Rerunning recovery for a release that already exists
-fails without modifying that release, preventing accidental duplicate release
-publication.
+Recovery rejects a non-`main` workflow ref, an absent tag, a prerelease tag, or
+a tag that does not point to a commit on `main`. Rerunning recovery for a
+release that already exists fails without modifying that release, preventing
+accidental duplicate release publication.
 
 The automated path cannot rely on the recovery workflow's former tag-push
 trigger: GitHub intentionally suppresses ordinary workflow runs caused by

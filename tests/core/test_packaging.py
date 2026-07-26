@@ -189,5 +189,9 @@ def test_operations_guide_documents_automatic_release_and_recovery():
     assert "Release recovery" in guide
     assert "vMAJOR.MINOR.PATCH" in guide
     assert "Git tags and GitHub Releases" in guide
+    assert "select `main`" in guide
+    assert "superseded" in guide
+    assert "exact-version and full-SHA tags" in guide
+    assert "does not update the major/minor, major, or `latest` aliases" in guide
     assert "git tag -a" not in guide
     assert "v1.2.3-rc.1" not in guide

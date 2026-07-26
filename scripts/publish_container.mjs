@@ -31,8 +31,15 @@ export function releaseTags(version, gitHead, image = DEFAULT_IMAGE) {
   ];
 }
 
-export function buildArguments(version, gitHead, metadataFile, image = DEFAULT_IMAGE) {
-  const tags = releaseTags(version, gitHead, image);
+function immutableReleaseTags(version, gitHead, image = DEFAULT_IMAGE) {
+  validated(version, gitHead);
+  return [
+    `${image}:${version}`,
+    `${image}:sha-${gitHead}`,
+  ];
+}
+
+function buildArgumentsForTags(version, gitHead, metadataFile, tags) {
   return [
     "buildx",
     "build",
@@ -50,6 +57,11 @@ export function buildArguments(version, gitHead, metadataFile, image = DEFAULT_I
   ];
 }
 
+export function buildArguments(version, gitHead, metadataFile, image = DEFAULT_IMAGE) {
+  const tags = releaseTags(version, gitHead, image);
+  return buildArgumentsForTags(version, gitHead, metadataFile, tags);
+}
+
 export function publishContainer({
   version,
   gitHead,
@@ -58,13 +70,17 @@ export function publishContainer({
   temporaryRoot = tmpdir(),
   summaryPath = process.env.GITHUB_STEP_SUMMARY,
   outputPath = process.env.GITHUB_OUTPUT,
+  immutableOnly = false,
 }) {
   const directory = mkdtempSync(join(temporaryRoot, "landlord-release-"));
   const metadataFile = join(directory, "metadata.json");
   try {
+    const tags = immutableOnly
+      ? immutableReleaseTags(version, gitHead, image)
+      : releaseTags(version, gitHead, image);
     const result = run(
       "docker",
-      buildArguments(version, gitHead, metadataFile, image),
+      buildArgumentsForTags(version, gitHead, metadataFile, tags),
       { stdio: "inherit" },
     );
     if (result.status !== 0) {
@@ -72,7 +88,7 @@ export function publishContainer({
     }
     const metadata = JSON.parse(readFileSync(metadataFile, "utf8"));
     const digest = metadata["containerimage.digest"];
-    if (!DIGEST_PATTERN.test(digest)) {
+    if (typeof digest !== "string" || !DIGEST_PATTERN.test(digest)) {
       throw new Error("Docker did not return a valid immutable image digest");
     }
     if (summaryPath) {
@@ -90,10 +106,15 @@ export function publishContainer({
 const invokedPath = process.argv[1] ? pathToFileURL(process.argv[1]).href : "";
 if (import.meta.url === invokedPath) {
   try {
+    const mode = process.argv[4] ?? "";
+    if (mode !== "" && mode !== "--immutable-only") {
+      throw new Error(`Unknown container publication option: ${mode}`);
+    }
     publishContainer({
       version: process.argv[2] ?? "",
       gitHead: process.argv[3] ?? "",
       image: process.env.IMAGE ?? DEFAULT_IMAGE,
+      immutableOnly: mode === "--immutable-only",
     });
   } catch (error) {
     console.error(error instanceof Error ? error.message : error);

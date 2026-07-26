@@ -64,10 +64,12 @@ def test_release_plugins_analyze_publish_container_then_create_github_release():
 
 def test_release_tooling_is_local_and_does_not_define_a_package_version():
     package = json.loads((PROJECT_ROOT / "package.json").read_text())
+    lockfile = json.loads((PROJECT_ROOT / "package-lock.json").read_text())
     dev_dependencies = package["devDependencies"]
 
     assert package["private"] is True
     assert "version" not in package
+    assert lockfile["name"] == "landlord-line-bot-mvp"
     assert package["scripts"]["release"] == "semantic-release"
     assert "semantic-release" in dev_dependencies
     assert "@semantic-release/exec" in dev_dependencies

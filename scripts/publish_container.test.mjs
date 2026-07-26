@@ -109,4 +109,54 @@ describe("publishContainer", () => {
       }),
     ).toThrow("Docker image publication failed");
   });
+
+  it("publishes only immutable tags for a superseded recovery", () => {
+    const root = mkdtempSync(join(tmpdir(), "publisher-test-"));
+    const run = vi.fn((_command, args) => {
+      const metadataPath = args[args.indexOf("--metadata-file") + 1];
+      writeFileSync(
+        metadataPath,
+        JSON.stringify({ "containerimage.digest": `sha256:${"b".repeat(64)}` }),
+      );
+      return { status: 0 };
+    });
+
+    publishContainer({
+      version: "1.2.3",
+      gitHead: SHA,
+      immutableOnly: true,
+      run,
+      temporaryRoot: root,
+    });
+
+    const tags = run.mock.calls[0][1].flatMap((argument, index, arguments_) =>
+      arguments_[index - 1] === "--tag" ? [argument] : [],
+    );
+    expect(tags).toEqual([
+      `${IMAGE}:1.2.3`,
+      `${IMAGE}:sha-${SHA}`,
+    ]);
+  });
+
+  it.each([
+    ["missing", {}],
+    ["malformed", { "containerimage.digest": "sha256:not-a-digest" }],
+    ["non-string", { "containerimage.digest": [`sha256:${"b".repeat(64)}`] }],
+  ])("rejects %s immutable digest metadata", (_case, metadata) => {
+    const root = mkdtempSync(join(tmpdir(), "publisher-test-"));
+    const run = vi.fn((_command, args) => {
+      const metadataPath = args[args.indexOf("--metadata-file") + 1];
+      writeFileSync(metadataPath, JSON.stringify(metadata));
+      return { status: 0 };
+    });
+
+    expect(() =>
+      publishContainer({
+        version: "1.2.3",
+        gitHead: SHA,
+        run,
+        temporaryRoot: root,
+      }),
+    ).toThrow("Docker did not return a valid immutable image digest");
+  });
 });
