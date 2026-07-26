@@ -1,9 +1,12 @@
-name: Release
+name: Release recovery
 
 on:
-  push:
-    tags:
-      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing stable release tag to recover
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -12,42 +15,78 @@ env:
   IMAGE: ghcr.io/jakechentw/landlord-line-bot
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-recovery-${{ inputs.tag }}
   cancel-in-progress: false
 
 jobs:
-  validate-tag:
-    name: Validate tag
+  validate:
+    name: Validate recovery tag
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+      commit: ${{ steps.tag.outputs.commit }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag }}
     steps:
-      - name: Require semantic version tag
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - id: tag
+        name: Require an unreleased stable tag on main
         shell: bash
         run: |
-          semver_pattern='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*)|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.((0|[1-9][0-9]*)|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
-          if [[ ! "$GITHUB_REF_NAME" =~ $semver_pattern ]]; then
-            echo "::error::Release tag must be vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-prerelease"
+          semver_pattern='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if [[ ! "$TAG" =~ $semver_pattern ]]; then
+            echo "::error::Recovery tag must be vMAJOR.MINOR.PATCH"
             exit 1
           fi
+          git fetch --force origin main "refs/tags/${TAG}:refs/tags/${TAG}"
+          commit="$(git rev-list -n 1 "$TAG")"
+          if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Recovery tag does not resolve to a full commit"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$commit" origin/main; then
+            echo "::error::Recovery tag must point to a commit on main"
+            exit 1
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::GitHub Release already exists for recovery tag"
+            exit 1
+          fi
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "commit=${commit}" >> "$GITHUB_OUTPUT"
 
   quality:
     name: Quality
     needs:
-      - validate-tag
+      - validate
     uses: ./.github/workflows/_quality.yml
+    with:
+      ref: ${{ inputs.tag }}
 
   image:
     name: Publish image
     needs:
-      - validate-tag
+      - validate
       - quality
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     outputs:
-      digest: ${{ steps.build.outputs.digest }}
+      digest: ${{ steps.publish.outputs.digest }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci
       - uses: docker/login-action@v4
         with:
           registry: ghcr.io
@@ -55,37 +94,17 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
-      - id: meta
-        uses: docker/metadata-action@v6
-        with:
-          images: ${{ env.IMAGE }}
-          flavor: latest=false
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}},enable=${{ !contains(github.ref_name, '-') }}
-            type=semver,pattern={{major}},enable=${{ !contains(github.ref_name, '-') }}
-            type=sha,format=long
-            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
-      - id: build
-        uses: docker/build-push-action@v7
-        env:
-          DOCKER_BUILD_RECORD_UPLOAD: "false"
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=release
-          cache-to: type=gha,mode=max,scope=release
-      - name: Record immutable image
-        run: |
-          echo "### Container image" >> "$GITHUB_STEP_SUMMARY"
-          echo "\`${IMAGE}@${{ steps.build.outputs.digest }}\`" >> "$GITHUB_STEP_SUMMARY"
+      - id: publish
+        name: Publish tagged container
+        run: >-
+          node scripts/publish_container.mjs
+          "${{ needs.validate.outputs.version }}"
+          "${{ needs.validate.outputs.commit }}"
 
   github-release:
     name: Create GitHub Release
     needs:
+      - validate
       - image
     runs-on: ubuntu-latest
     permissions:
@@ -93,23 +112,13 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
-      TAG: ${{ github.ref_name }}
+      TAG: ${{ inputs.tag }}
       DIGEST: ${{ needs.image.outputs.digest }}
     steps:
       - name: Create release
         shell: bash
         run: |
-          release_notes="Container image: ${IMAGE}@${DIGEST}"
-          if [[ "$TAG" == *-* ]]; then
-            gh release create "$TAG" \
-              --verify-tag \
-              --generate-notes \
-              --notes "$release_notes" \
-              --prerelease \
-              --latest=false
-          else
-            gh release create "$TAG" \
-              --verify-tag \
-              --generate-notes \
-              --notes "$release_notes"
-          fi
+          gh release create "$TAG" \
+            --verify-tag \
+            --generate-notes \
+            --notes "Container image: ${IMAGE}@${DIGEST}"

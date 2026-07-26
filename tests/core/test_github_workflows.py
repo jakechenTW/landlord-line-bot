@@ -7,9 +7,7 @@ import yaml
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW_ROOT = PROJECT_ROOT / ".github" / "workflows"
 CANONICAL_IMAGE = "ghcr.io/jakechentw/landlord-line-bot"
-PINNED_SETUP_UV = (
-    "astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b"
-)
+PINNED_SETUP_UV = "astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b"
 
 
 def load_workflow(name: str) -> dict[str, object]:
@@ -39,7 +37,6 @@ def test_ci_triggers_and_permissions_are_read_only():
     assert workflow["on"]["pull_request"] == {}
     assert workflow["on"]["push"]["branches"] == ["main"]
     assert workflow["permissions"] == {"contents": "read"}
-    assert workflow["concurrency"]["cancel-in-progress"] == "true"
 
 
 def test_ci_runs_all_language_and_container_checks():
@@ -78,97 +75,129 @@ def test_ci_actions_use_approved_versions():
 
     assert PINNED_SETUP_UV in actions
     assert all(
-        action == PINNED_SETUP_UV
-        or re.fullmatch(r"[^@]+@v[1-9][0-9]*", action)
+        action == PINNED_SETUP_UV or re.fullmatch(r"[^@]+@v[1-9][0-9]*", action)
         for action in actions
     )
 
 
-def test_release_trigger_permissions_and_dependency_chain():
+def test_quality_workflow_accepts_an_optional_source_ref():
+    workflow = load_workflow("_quality.yml")
+
+    assert workflow["on"]["workflow_call"]["inputs"]["ref"] == {
+        "required": "false",
+        "type": "string",
+    }
+    for job_name in ("python", "frontend"):
+        checkout = next(
+            step
+            for step in workflow["jobs"][job_name]["steps"]
+            if step.get("uses") == "actions/checkout@v6"
+        )
+        assert checkout["with"]["ref"] == "${{ inputs.ref || github.sha }}"
+
+
+def test_ci_serializes_main_and_releases_only_after_all_checks():
+    workflow = load_workflow("ci.yml")
+    release = workflow["jobs"]["release"]
+
+    assert workflow["concurrency"]["cancel-in-progress"] == (
+        "${{ github.event_name == 'pull_request' }}"
+    )
+    assert release["needs"] == ["quality", "container"]
+    assert release["if"] == (
+        "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}"
+    )
+    assert release["permissions"] == {
+        "contents": "write",
+        "packages": "write",
+    }
+
+
+def test_ci_release_uses_locked_tooling_full_history_and_builtin_token():
+    release = load_workflow("ci.yml")["jobs"]["release"]
+    steps = release["steps"]
+
+    checkout = next(step for step in steps if step.get("uses") == "actions/checkout@v6")
+    assert checkout["with"]["fetch-depth"] == "0"
+    setup_node = next(step for step in steps if step.get("uses") == "actions/setup-node@v6")
+    assert setup_node["with"]["node-version"] == "24"
+    commands = job_commands(release)
+    assert "npm ci" in commands
+    assert "npm run release" in commands
+    assert "npx " not in commands
+    release_step = next(step for step in steps if step.get("name") == "Semantic release")
+    assert release_step["env"]["GITHUB_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"
+    assert release_step["env"]["IMAGE"] == CANONICAL_IMAGE
+
+
+def test_ci_release_prepares_multi_platform_ghcr_publication():
+    release = load_workflow("ci.yml")["jobs"]["release"]
+    actions = {step["uses"] for step in release["steps"] if "uses" in step}
+
+    assert {
+        "docker/login-action@v4",
+        "docker/setup-qemu-action@v4",
+        "docker/setup-buildx-action@v4",
+    }.issubset(actions)
+    login = next(step for step in release["steps"] if step.get("uses") == "docker/login-action@v4")
+    assert login["with"]["registry"] == "ghcr.io"
+    assert login["with"]["password"] == "${{ secrets.GITHUB_TOKEN }}"
+
+
+def test_recovery_is_manual_stable_tag_only_and_read_only_by_default():
+    workflow = load_workflow("release.yml")
+
+    assert set(workflow["on"]) == {"workflow_dispatch"}
+    tag_input = workflow["on"]["workflow_dispatch"]["inputs"]["tag"]
+    assert tag_input["required"] == "true"
+    assert tag_input["type"] == "string"
+    assert workflow["permissions"] == {"contents": "read"}
+    assert workflow["concurrency"]["cancel-in-progress"] == "false"
+
+    validate_commands = job_commands(workflow["jobs"]["validate"])
+    assert "vMAJOR.MINOR.PATCH" in validate_commands
+    assert "git merge-base --is-ancestor" in validate_commands
+    assert "origin/main" in validate_commands
+    assert "gh release view" in validate_commands
+
+
+def test_recovery_validates_tagged_source_before_publishing():
     workflow = load_workflow("release.yml")
     jobs = workflow["jobs"]
 
-    assert workflow["on"] == {"push": {"tags": ["v*.*.*"]}}
-    assert workflow["permissions"] == {"contents": "read"}
-    assert workflow["concurrency"]["cancel-in-progress"] == "false"
-    assert jobs["quality"]["needs"] == ["validate-tag"]
+    assert jobs["quality"]["needs"] == ["validate"]
     assert jobs["quality"]["uses"] == "./.github/workflows/_quality.yml"
-    assert jobs["image"]["needs"] == ["validate-tag", "quality"]
+    assert jobs["quality"]["with"]["ref"] == "${{ inputs.tag }}"
+    assert jobs["image"]["needs"] == ["validate", "quality"]
     assert jobs["image"]["permissions"] == {
         "contents": "read",
         "packages": "write",
     }
-    assert jobs["github-release"]["needs"] == ["image"]
+    assert jobs["github-release"]["needs"] == ["validate", "image"]
     assert jobs["github-release"]["permissions"] == {"contents": "write"}
-    assert jobs["image"]["outputs"]["digest"] == "${{ steps.build.outputs.digest }}"
 
 
-def test_release_revalidates_source_and_publishes_multi_platform_image():
+def test_recovery_calls_shared_publisher_and_creates_release_last():
     workflow = load_workflow("release.yml")
     jobs = workflow["jobs"]
+    image_commands = job_commands(jobs["image"])
+    release_commands = job_commands(jobs["github-release"])
 
-    assert "GITHUB_REF_NAME" in job_commands(jobs["validate-tag"])
-
-    image_steps = jobs["image"]["steps"]
-    login = next(step for step in image_steps if step.get("uses") == "docker/login-action@v4")
-    assert login["with"]["registry"] == "ghcr.io"
-    assert login["with"]["password"] == "${{ secrets.GITHUB_TOKEN }}"
-
-    metadata = next(
-        step for step in image_steps if step.get("uses") == "docker/metadata-action@v6"
-    )
-    tags = metadata["with"]["tags"]
-    assert "type=semver,pattern={{version}}" in tags
-    assert "type=semver,pattern={{major}}.{{minor}}" in tags
-    assert "type=semver,pattern={{major}}" in tags
-    assert "type=sha,format=long" in tags
-    assert "type=raw,value=latest" in tags
-
-    build = next(
-        step for step in image_steps if step.get("uses") == "docker/build-push-action@v7"
-    )
-    assert build["with"]["platforms"] == "linux/amd64,linux/arm64"
-    assert build["with"]["push"] == "true"
-
-
-def test_release_uses_canonical_image_name_everywhere():
-    workflow = load_workflow("release.yml")
-    jobs = workflow["jobs"]
-
-    assert workflow["env"]["IMAGE"] == CANONICAL_IMAGE
-
-    metadata = next(
-        step
-        for step in jobs["image"]["steps"]
-        if step.get("uses") == "docker/metadata-action@v6"
-    )
-    assert metadata["with"]["images"] == "${{ env.IMAGE }}"
-
-    summary = next(
-        step for step in jobs["image"]["steps"] if step.get("name") == "Record immutable image"
-    )
-    assert "${IMAGE}@${{ steps.build.outputs.digest }}" in summary["run"]
-
-    assert "Container image: ${IMAGE}@${DIGEST}" in job_commands(
-        jobs["github-release"]
-    )
-
-
-def test_release_is_created_last_with_generated_notes_and_digest():
-    workflow = load_workflow("release.yml")
-    release_job = workflow["jobs"]["github-release"]
-    command = job_commands(release_job)
-
-    assert "gh release create" in command
-    assert "--verify-tag" in command
-    assert "--generate-notes" in command
-    assert "--prerelease" in command
-    assert "needs.image.outputs.digest" in str(release_job)
-    assert release_job["env"]["GH_REPO"] == "${{ github.repository }}"
+    assert "npm ci" in image_commands
+    assert "node scripts/publish_container.mjs" in image_commands
+    assert "needs.validate.outputs.version" in image_commands
+    assert "needs.validate.outputs.commit" in image_commands
+    assert jobs["image"]["outputs"]["digest"] == "${{ steps.publish.outputs.digest }}"
+    assert "gh release create" in release_commands
+    assert "--verify-tag" in release_commands
+    assert "--generate-notes" in release_commands
+    assert "needs.image.outputs.digest" in str(jobs["github-release"])
+    assert jobs["github-release"]["env"]["GH_REPO"] == "${{ github.repository }}"
 
 
 def test_release_actions_use_stable_major_versions():
-    workflow = load_workflow("release.yml")
+    workflows = (load_workflow("ci.yml"), load_workflow("release.yml"))
+    actions = set().union(*(used_actions(workflow) for workflow in workflows))
 
-    assert used_actions(workflow)
-    assert all(re.fullmatch(r"[^@]+@v[1-9][0-9]*", action) for action in used_actions(workflow))
+    assert actions
+    assert all(re.fullmatch(r"[^@]+@v[1-9][0-9]*", action) for action in actions)
