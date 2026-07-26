@@ -45,6 +45,9 @@ jobs:
     permissions:
       contents: write
       packages: write
+    concurrency:
+      group: ${{ github.repository }}-publication
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v6
         with:

@@ -8,6 +8,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW_ROOT = PROJECT_ROOT / ".github" / "workflows"
 CANONICAL_IMAGE = "ghcr.io/jakechentw/landlord-line-bot"
 PINNED_SETUP_UV = "astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b"
+PUBLICATION_CONCURRENCY_GROUP = "${{ github.repository }}-publication"
 
 
 def load_workflow(name: str) -> dict[str, object]:
@@ -111,6 +112,10 @@ def test_ci_serializes_main_and_releases_only_after_all_checks():
         "contents": "write",
         "packages": "write",
     }
+    assert release["concurrency"] == {
+        "group": PUBLICATION_CONCURRENCY_GROUP,
+        "cancel-in-progress": "false",
+    }
 
 
 def test_ci_release_uses_locked_tooling_full_history_and_builtin_token():
@@ -152,13 +157,18 @@ def test_recovery_is_manual_stable_tag_only_and_read_only_by_default():
     assert tag_input["required"] == "true"
     assert tag_input["type"] == "string"
     assert workflow["permissions"] == {"contents": "read"}
-    assert workflow["concurrency"]["cancel-in-progress"] == "false"
+    assert workflow["concurrency"] == {
+        "group": PUBLICATION_CONCURRENCY_GROUP,
+        "cancel-in-progress": "false",
+    }
 
     validate_commands = job_commands(workflow["jobs"]["validate"])
     assert "vMAJOR.MINOR.PATCH" in validate_commands
     assert "git merge-base --is-ancestor" in validate_commands
     assert "origin/main" in validate_commands
-    assert "gh release view" in validate_commands
+    assert "gh api --include --silent" in validate_commands
+    assert "HTTP/[0-9.]+ 404" in validate_commands
+    assert "Unable to verify whether a GitHub Release already exists" in validate_commands
 
 
 def test_recovery_validates_tagged_source_before_publishing():
@@ -167,12 +177,16 @@ def test_recovery_validates_tagged_source_before_publishing():
 
     assert jobs["quality"]["needs"] == ["validate"]
     assert jobs["quality"]["uses"] == "./.github/workflows/_quality.yml"
-    assert jobs["quality"]["with"]["ref"] == "${{ inputs.tag }}"
+    assert jobs["quality"]["with"]["ref"] == "${{ needs.validate.outputs.commit }}"
     assert jobs["image"]["needs"] == ["validate", "quality"]
     assert jobs["image"]["permissions"] == {
         "contents": "read",
         "packages": "write",
     }
+    image_checkout = next(
+        step for step in jobs["image"]["steps"] if step.get("uses") == "actions/checkout@v6"
+    )
+    assert image_checkout["with"]["ref"] == "${{ needs.validate.outputs.commit }}"
     assert jobs["github-release"]["needs"] == ["validate", "image"]
     assert jobs["github-release"]["permissions"] == {"contents": "write"}
 
@@ -191,6 +205,9 @@ def test_recovery_calls_shared_publisher_and_creates_release_last():
     assert "gh release create" in release_commands
     assert "--verify-tag" in release_commands
     assert "--generate-notes" in release_commands
+    assert "git fetch --force origin" in release_commands
+    assert 'git rev-list -n 1 "$TAG"' in release_commands
+    assert '"$remote_commit" != "$COMMIT"' in release_commands
     assert "needs.image.outputs.digest" in str(jobs["github-release"])
     assert jobs["github-release"]["env"]["GH_REPO"] == "${{ github.repository }}"
 

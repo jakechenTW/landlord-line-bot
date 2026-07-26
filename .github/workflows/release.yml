@@ -15,7 +15,7 @@ env:
   IMAGE: ghcr.io/jakechentw/landlord-line-bot
 
 concurrency:
-  group: release-recovery-${{ inputs.tag }}
+  group: ${{ github.repository }}-publication
   cancel-in-progress: false
 
 jobs:
@@ -52,10 +52,19 @@ jobs:
             echo "::error::Recovery tag must point to a commit on main"
             exit 1
           fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          release_probe="$(mktemp)"
+          if gh api --include --silent "repos/${GH_REPO}/releases/tags/${TAG}" >"$release_probe" 2>&1; then
+            rm "$release_probe"
             echo "::error::GitHub Release already exists for recovery tag"
             exit 1
           fi
+          if ! grep -Eq '^HTTP/[0-9.]+ 404' "$release_probe"; then
+            cat "$release_probe" >&2
+            rm "$release_probe"
+            echo "::error::Unable to verify whether a GitHub Release already exists"
+            exit 1
+          fi
+          rm "$release_probe"
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
           echo "commit=${commit}" >> "$GITHUB_OUTPUT"
 
@@ -65,7 +74,7 @@ jobs:
       - validate
     uses: ./.github/workflows/_quality.yml
     with:
-      ref: ${{ inputs.tag }}
+      ref: ${{ needs.validate.outputs.commit }}
 
   image:
     name: Publish image
@@ -81,7 +90,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ needs.validate.outputs.commit }}
       - uses: actions/setup-node@v6
         with:
           node-version: "24"
@@ -113,11 +122,21 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
       TAG: ${{ inputs.tag }}
+      COMMIT: ${{ needs.validate.outputs.commit }}
       DIGEST: ${{ needs.image.outputs.digest }}
     steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
       - name: Create release
         shell: bash
         run: |
+          git fetch --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          remote_commit="$(git rev-list -n 1 "$TAG")"
+          if [[ "$remote_commit" != "$COMMIT" ]]; then
+            echo "::error::Recovery tag changed after validation"
+            exit 1
+          fi
           gh release create "$TAG" \
             --verify-tag \
             --generate-notes \
