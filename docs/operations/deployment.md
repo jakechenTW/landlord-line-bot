@@ -52,33 +52,32 @@ backup procedure.
 ## CI and release automation
 
 Every pull request and every push to `main` runs the Python checks, frontend
-checks, and a non-publishing container build. Before enabling releases, confirm
-that the repository's Actions settings permit workflows to request
-`packages: write` and `contents: write` permissions for `GITHUB_TOKEN`. The
-publishing workflow uses that built-in token and requires no custom registry
-secret. Restrict production release authority by protecting tags with a `v*`
-tag rule and limiting who may create those tags.
+checks, and a non-publishing container build. A successful push to `main` then
+runs semantic-release. The built-in `GITHUB_TOKEN` requires `contents: write`
+and `packages: write`; no custom registry token or personal access token is
+used.
 
-To initiate a stable production release, create and push a semantic-version
-tag:
+semantic-release compares commits with the latest `vMAJOR.MINOR.PATCH` tag.
+`fix` creates a patch release, `feat` creates a minor release, and a
+`BREAKING CHANGE` footer or breaking `!` marker creates a major release.
+Documentation, test, CI, build, and chore-only changes do not create a release.
 
-```bash
-git tag -a v1.2.3 -m "Release v1.2.3"
-git push origin v1.2.3
-```
+A release publishes the `linux/amd64` and `linux/arm64` image to
+`ghcr.io/jakechentw/landlord-line-bot` with exact version, major/minor, major,
+full-SHA, and `latest` tags, then creates the matching GitHub Release with
+generated notes. Git tags and GitHub Releases are the authoritative version
+history; `pyproject.toml` is not updated by release automation.
 
-The release workflow accepts `vMAJOR.MINOR.PATCH` tags and prerelease tags in
-the form `vMAJOR.MINOR.PATCH-prerelease`. It publishes to
-`ghcr.io/jakechentw/landlord-line-bot`. A stable `v1.2.3` release publishes
-the `1.2.3`, `1.2`, `1`, `sha-<full-git-sha>`, and `latest` tags. A prerelease
-such as `v1.2.3-rc.1` publishes only its exact version and
-`sha-<full-git-sha>` tags, does not advance the moving tags, and creates a
-prerelease GitHub Release.
+Copy the immutable image digest from the release workflow summary and set
+`APP_IMAGE` to `ghcr.io/jakechentw/landlord-line-bot@sha256:...` when
+deploying.
 
-Copy the immutable image digest from the release workflow summary or the
-GitHub Release notes and set `APP_IMAGE` to
-`ghcr.io/jakechentw/landlord-line-bot@sha256:...` when deploying. Failed tag
-validation or image publication does not create a GitHub Release.
+If semantic-release created a stable tag but image or GitHub Release
+publication failed, open Actions, select **Release recovery**, choose **Run
+workflow**, and enter the exact existing `vMAJOR.MINOR.PATCH` tag. Recovery
+accepts only a tag whose commit is on `main`, reruns validation, republishes
+the same image tags, and creates the missing GitHub Release. Do not create,
+move, or replace a release tag manually.
 
 A clean deployment host must be able to read the GHCR package before
 `docker compose pull`. Choose one access model:

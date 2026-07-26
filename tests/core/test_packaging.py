@@ -175,3 +175,19 @@ def test_operations_guide_covers_required_runbook_sections():
     assert f"${{PUBLIC_BASE_URL}}{reverse('app-liff-login')}" in guide
     assert "`MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD`" in guide
     assert "bucket-scoped" in guide
+
+
+def test_operations_guide_documents_automatic_release_and_recovery():
+    guide = (PROJECT_ROOT / "docs/operations/deployment.md").read_text()
+
+    assert "semantic-release" in guide
+    assert "`fix`" in guide
+    assert "`feat`" in guide
+    assert "`BREAKING CHANGE`" in guide
+    assert "do not create a release" in guide
+    assert "workflow summary" in guide
+    assert "Release recovery" in guide
+    assert "vMAJOR.MINOR.PATCH" in guide
+    assert "Git tags and GitHub Releases" in guide
+    assert "git tag -a" not in guide
+    assert "v1.2.3-rc.1" not in guide
