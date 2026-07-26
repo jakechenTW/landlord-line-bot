@@ -3,14 +3,18 @@
   "scripts": {
     "test": "vitest run --environment jsdom",
     "typecheck": "tsc --noEmit",
-    "build": "esbuild static/src/liff.ts --bundle --format=esm --target=es2022 --outfile=static/dist/liff.js"
+    "build": "esbuild static/src/liff.ts --bundle --format=esm --target=es2022 --outfile=static/dist/liff.js",
+    "release": "semantic-release"
   },
   "dependencies": {
     "@line/liff": "^2.27.2"
   },
   "devDependencies": {
+    "@semantic-release/exec": "^7.1.0",
+    "conventional-changelog-conventionalcommits": "^10.2.1",
     "esbuild": "^0.25.10",
     "jsdom": "^27.0.0",
+    "semantic-release": "^25.0.8",
     "typescript": "^5.9.3",
     "vitest": "^3.2.4"
   }
